@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=YouTube Studio
+GenericName=AI Video Production Studio
+Comment=Local-first AI YouTube production studio (daemon + Hyperframes + Qwen3-TTS + OpenCode)
+Exec=/home/shrijan/.local/bin/youtube-studio
+Icon=/home/shrijan/.local/share/youtube-studio/app/icons/icon.png
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=youtube;video;hyperframes;tts;studio;
+StartupNotify=true
+StartupWMClass=youtube-studio
+Actions=open-browser;stop-daemon;
+
+[Desktop Action open-browser]
+Name=Open Studio in Browser
+Exec=/home/shrijan/.local/bin/studio-daemon open
+
+[Desktop Action stop-daemon]
+Name=Stop Studio Daemon
+Exec=/home/shrijan/.local/bin/studio-daemon stop

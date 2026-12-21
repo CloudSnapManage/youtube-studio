@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>YouTube Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark"><span></span></div>
+        <div>
+          <div class="brand-name">FRAME</div>
+          <div class="brand-sub">YouTube Studio</div>
+        </div>
+      </div>
+      <nav id="nav" class="nav">
+        <a href="#/dashboard" data-nav="dashboard"><span class="nav-ico">◈</span>Dashboard</a>
+        <a href="#/activity" data-nav="activity"><span class="nav-ico">≡</span>Activity</a>
+        <a href="#/assets" data-nav="assets"><span class="nav-ico">▤</span>Asset Library</a>
+        <a href="#/personas" data-nav="personas"><span class="nav-ico">◉</span>Voice Personas</a>
+        <a href="#/scheduler" data-nav="scheduler"><span class="nav-ico">◷</span>Scheduler</a>
+        <a href="#/settings" data-nav="settings"><span class="nav-ico">⚙</span>Settings</a>
+        <a href="#/diagnostics" data-nav="diagnostics"><span class="nav-ico">✚</span>Diagnostics</a>
+      </nav>
+      <div class="sidebar-foot">
+        <div id="daemon-pill" class="daemon-pill"><span class="dot"></span><span>Connecting…</span></div>
+        <div class="muted tiny">Local-first · daemon-owned</div>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <div id="view-title" class="view-title">Dashboard</div>
+          <div id="view-sub" class="view-sub"></div>
+        </div>
+        <div class="topbar-actions">
+          <button id="refresh-btn" class="btn ghost" title="Refresh">↻ Refresh</button>
+          <button id="new-job-btn" class="btn primary">＋ New Production</button>
+        </div>
+      </header>
+      <section id="view" class="view"></section>
+    </main>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

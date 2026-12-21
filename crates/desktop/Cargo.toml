@@ -1,0 +1,16 @@
+[package]
+name = "youtube-studio"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "youtube-studio"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.1", features = ["tray-icon"] }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -1,0 +1,15 @@
+[Unit]
+Description=YouTube Studio local-first production daemon
+Documentation=file:///home/shrijan/Projects/youtube-studio/docs/ARCHITECTURE.md
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/studio-daemon serve
+Restart=on-failure
+RestartSec=3
+# The daemon stores its own SQLite DB, logs and artifacts under the data dir.
+Environment=RUST_LOG=info,studio_server=info,studio_workflow=info
+
+[Install]
+WantedBy=default.target

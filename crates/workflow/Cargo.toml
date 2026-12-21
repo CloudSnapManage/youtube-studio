@@ -1,0 +1,20 @@
+[package]
+name = "studio-workflow"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+studio-core = { path = "../core" }
+studio-db = { path = "../db" }
+studio-integrations = { path = "../integrations" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+hex.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true

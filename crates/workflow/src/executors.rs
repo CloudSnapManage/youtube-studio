@@ -1,0 +1,1249 @@
+use crate::approval::latest_valid_final_approval;
+use crate::PendingArtifact;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use studio_core::models::{DownloadRecord, Job, JobStage, VoicePersona};
+use studio_core::stages::StageId;
+use studio_core::util::{new_id, now_rfc3339, sha256_str};
+use studio_core::{AppPaths, StudioError, StudioResult};
+use studio_db::Database;
+use studio_integrations::{assets::DownloadManager, ffmpeg, hyperframe, opencode, qwen, youtube};
+
+pub struct ExecContext<'a> {
+    pub paths: &'a AppPaths,
+    pub db: &'a Arc<Database>,
+    pub settings: &'a HashMap<String, String>,
+    pub job: &'a Job,
+    pub stage: &'a JobStage,
+    pub attempt: i64,
+    pub temp_dir: PathBuf,
+    pub feedback: Option<String>,
+    pub progress: &'a (dyn Fn(u8, String) + Send + Sync),
+}
+
+impl ExecContext<'_> {
+    fn progress(&self, pct: u8, msg: String) {
+        (self.progress)(pct, msg);
+    }
+}
+
+pub struct StageExecution {
+    pub artifacts: Vec<PendingArtifact>,
+    pub ai_session_ref: Option<String>,
+    pub logs: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptScene {
+    pub id: String,
+    pub narration: String,
+    #[serde(default)]
+    pub visual_concept: String,
+    #[serde(default)]
+    pub asset_requirements: Vec<String>,
+    pub duration_seconds: f64,
+    #[serde(default)]
+    pub source_refs: Vec<String>,
+    #[serde(default)]
+    pub on_screen_text: String,
+    #[serde(default)]
+    pub audio_instructions: String,
+    #[serde(default)]
+    pub transition_instructions: String,
+}
+
+fn setting<'a>(s: &'a HashMap<String, String>, key: &str, default: &'a str) -> &'a str {
+    s.get(key).map(|v| v.as_str()).filter(|v| !v.trim().is_empty()).unwrap_or(default)
+}
+
+fn mode(job: &Job) -> &str {
+    if job.engine_mode == "simulated" { "simulated" } else { "live" }
+}
+
+fn write_json(dir: &Path, filename: &str, value: &Value) -> StudioResult<PathBuf> {
+    let path = dir.join(filename);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(value)?)?;
+    Ok(path)
+}
+
+fn artifact(kind: &str, name: &str, path: PathBuf, mime: &str, metadata: Value) -> PendingArtifact {
+    PendingArtifact {
+        kind: kind.to_string(),
+        name: name.to_string(),
+        path,
+        mime: mime.to_string(),
+        metadata,
+        created_by: "studio-engine".to_string(),
+    }
+}
+
+fn read_latest_json(db: &Database, job_id: &str, kind: &str, name: &str) -> StudioResult<Value> {
+    let v = db.latest_artifact_by_name(job_id, kind, name)?.ok_or_else(|| {
+        StudioError::new("missing_artifact", format!("Required artifact {kind}/{name} is missing"))
+            .guidance("Rerun the earlier stage that produces this artifact.")
+    })?;
+    let raw = std::fs::read_to_string(&v.path).map_err(|e| {
+        StudioError::new("missing_artifact", format!("Artifact file for {kind}/{name} cannot be read: {e}"))
+    })?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn latest_path(db: &Database, job_id: &str, kind: &str, name: &str) -> StudioResult<PathBuf> {
+    let v = db.latest_artifact_by_name(job_id, kind, name)?.ok_or_else(|| {
+        StudioError::new("missing_artifact", format!("Required artifact {kind}/{name} is missing"))
+            .guidance("Rerun the earlier stage that produces this artifact.")
+    })?;
+    let p = PathBuf::from(&v.path);
+    if !p.is_file() {
+        return Err(StudioError::new("missing_artifact", format!("Artifact file {kind}/{name} is missing on disk"))
+            .guidance("Rerun the stage that produces this artifact."));
+    }
+    Ok(p)
+}
+
+pub fn parse_script_scenes(script: &Value) -> StudioResult<Vec<ScriptScene>> {
+    let scenes = script
+        .get("scenes")
+        .and_then(|s| s.as_array())
+        .ok_or_else(|| StudioError::new("invalid_script", "Script JSON has no scenes array"))?;
+    let mut out = Vec::new();
+    for (i, sc) in scenes.iter().enumerate() {
+        let mut scene: ScriptScene = serde_json::from_value(sc.clone()).map_err(|e| {
+            StudioError::new("invalid_script", format!("Scene {} is invalid: {e}", i + 1))
+        })?;
+        if scene.id.trim().is_empty() {
+            scene.id = format!("scene-{}", i + 1);
+        }
+        if scene.duration_seconds <= 0.0 {
+            let words = scene.narration.split_whitespace().count() as f64;
+            scene.duration_seconds = (words / 2.6).clamp(2.0, 30.0);
+        }
+        scene.duration_seconds = scene.duration_seconds.clamp(1.0, 45.0);
+        if scene.on_screen_text.trim().is_empty() {
+            scene.on_screen_text = scene.id.clone();
+        }
+        out.push(scene);
+    }
+    if out.is_empty() {
+        return Err(StudioError::new("invalid_script", "Script contains no scenes"));
+    }
+    Ok(out)
+}
+
+fn strip_html(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    let mut lower = html.to_lowercase();
+    // Drop script/style blocks with a simple scan.
+    loop {
+        let mut removed = false;
+        for tag in ["script", "style", "noscript"] {
+            let open = format!("<{tag}");
+            let close = format!("</{tag}>");
+            if let Some(start) = lower.find(&open) {
+                if let Some(end_rel) = lower[start..].find(&close) {
+                    let end = start + end_rel + close.len();
+                    lower.replace_range(start..end, " ");
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+    for ch in lower.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">");
+    let mut collapsed = String::new();
+    let mut last_space = false;
+    for ch in decoded.chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                collapsed.push(' ');
+                last_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            last_space = false;
+        }
+    }
+    collapsed.trim().chars().take(9000).collect()
+}
+
+async fn fetch_sources(job: &Job) -> Vec<Value> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(25))
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .user_agent("YouTubeStudio/0.1 (local research fetcher)")
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build();
+    let mut out = Vec::new();
+    for (i, url) in job.source_urls.iter().enumerate() {
+        let id = format!("S{}", i + 1);
+        let mut entry = json!({"id": id, "url": url, "status": "unfetched", "title": "", "excerpt": ""});
+        if let Ok(client) = &client {
+            match client.get(url).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                        let text = resp.text().await.unwrap_or_default();
+                        if ct.contains("html") || text.trim_start().starts_with('<') {
+                            let title = text
+                                .split("<title")
+                                .nth(1)
+                                .and_then(|s| s.split('>').nth(1))
+                                .and_then(|s| s.split("</title>").next())
+                                .map(|s| s.trim().chars().take(160).collect::<String>())
+                                .unwrap_or_default();
+                            entry["title"] = json!(title);
+                            entry["excerpt"] = json!(strip_html(&text));
+                        } else {
+                            entry["excerpt"] = json!(text.chars().take(9000).collect::<String>());
+                        }
+                        entry["status"] = json!("fetched");
+                    } else {
+                        entry["status"] = json!("fetch_failed");
+                        entry["error"] = json!(format!("HTTP {status}"));
+                    }
+                }
+                Err(e) => {
+                    entry["status"] = json!("fetch_failed");
+                    entry["error"] = json!(e.to_string());
+                }
+            }
+        }
+        out.push(entry);
+    }
+    out
+}
+
+async fn opencode_json(ctx: &ExecContext<'_>, prompt: &str, title: &str) -> StudioResult<(Value, String, Value)> {
+    let client = opencode::OpenCodeClient::discover().await?;
+    let dir = ctx.paths.job_project_dir(&ctx.job.id).join("opencode");
+    std::fs::create_dir_all(&dir)?;
+    let model = ctx.settings.get("opencode.model").map(|s| s.as_str()).filter(|s| !s.trim().is_empty());
+    let session_id = client.create_session(title, &dir.to_string_lossy(), model).await?;
+    let timeout: u64 = setting(ctx.settings, "opencode.timeout_seconds", "240").parse().unwrap_or(240);
+    let result = client.prompt_and_wait(&session_id, prompt, timeout).await;
+    match result {
+        Ok((reply, meta)) => {
+            let parsed = opencode::parse_json_reply(&reply).map_err(|e| {
+                StudioError::new(e.code, format!("{} Reply started with: {}", e.message, reply.chars().take(200).collect::<String>()))
+                    .retryable(true)
+                    .guidance("Retry the stage; the prompt requires strict JSON.")
+            })?;
+            Ok((parsed, session_id, meta))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// ------------------------- stage implementations -------------------------
+
+async fn job_creation(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let value = json!({
+        "job_id": ctx.job.id,
+        "topic": ctx.job.topic,
+        "description": ctx.job.description,
+        "categories": ctx.job.categories,
+        "source_urls": ctx.job.source_urls,
+        "asset_urls": ctx.job.asset_urls,
+        "approval_profile": ctx.job.approval_profile,
+        "sensitive": ctx.job.sensitive,
+        "engine_mode": ctx.job.engine_mode,
+        "resolution": ctx.job.resolution,
+        "voice_persona": {"id": ctx.job.voice_persona_id, "name": ctx.job.voice_persona_name, "language": ctx.job.voice_language},
+    });
+    let path = write_json(&ctx.temp_dir, "job_config.json", &value)?;
+    Ok(StageExecution {
+        artifacts: vec![artifact("config", "job_config.json", path, "application/json", json!({"kind":"job_config"}))],
+        ai_session_ref: None,
+        logs: "Job configuration snapshotted".into(),
+    })
+}
+
+async fn research(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let feedback = ctx.feedback.clone().unwrap_or_default();
+    if mode(ctx.job) == "simulated" {
+        let sources = fetch_sources(ctx.job).await;
+        let key_points = vec![
+            format!("Simulated research outline for: {}", ctx.job.topic),
+            "This artifact was produced in Simulated mode and contains no AI-generated factual claims.".to_string(),
+            "Switch the job to Live mode to run OpenCode research and scripting.".to_string(),
+        ];
+        let claims: Vec<Value> = vec![json!({
+            "claim": format!("Simulated outline only — no factual verification was performed for '{}'.", ctx.job.topic),
+            "status": "unverified",
+            "source_refs": [],
+            "notes": "Simulated mode"
+        })];
+        let value = json!({
+            "summary": format!("Simulated research for '{}'. No external facts were generated.", ctx.job.topic),
+            "key_points": key_points,
+            "claims": claims,
+            "sources": sources,
+            "sensitive": ctx.job.sensitive,
+            "engine_mode": "simulated",
+            "generated_at": now_rfc3339(),
+        });
+        let path = write_json(&ctx.temp_dir, "research.json", &value)?;
+        return Ok(StageExecution {
+            artifacts: vec![artifact("research", "research.json", path, "application/json", json!({"summary": value["summary"]}))],
+            ai_session_ref: None,
+            logs: "Simulated research artifact created".into(),
+        });
+    }
+    ctx.progress(10, "Fetching provided source URLs".into());
+    let sources = fetch_sources(ctx.job).await;
+    let source_ids: Vec<String> = sources.iter().filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(str::to_string)).collect();
+    let source_text = serde_json::to_string(&sources)?;
+    let prompt = format!(
+        r#"You are the research desk for a local-first YouTube production studio. Research the topic below and return STRICT JSON only (no markdown fences, no commentary).
+
+TOPIC: {topic}
+DESCRIPTION: {description}
+CATEGORIES: {categories}
+
+USER-PROVIDED SOURCES (already fetched by the studio, JSON):
+{sources}
+
+RULES:
+- Prefer primary sources. Every confirmed claim must cite at least one source ID from the provided list (S1, S2, ...).
+- Never invent URLs or source IDs. If a claim cannot be traced to a provided source, set "status" to "unverified" and "source_refs" to [].
+- Use "contradiction" when provided sources disagree.
+- Keep claims specific and useful for a video script. Aim for 4-8 claims and 3-6 key points.
+- Set "sensitive" to true if the topic touches health, politics, elections, finance, crime, minors, self-harm, war or other high-stakes areas.
+- If the reviewer left feedback, address it: {feedback}
+
+Return JSON with this exact shape:
+{{
+  "summary": "short research brief",
+  "key_points": ["..."],
+  "claims": [{{"claim": "...", "status": "confirmed|unverified|contradiction", "source_refs": ["S1"], "notes": "..."}}],
+  "sensitive": false,
+  "notes": "any caveats"
+}}"#,
+        topic = ctx.job.topic,
+        description = ctx.job.description,
+        categories = ctx.job.categories.join(", "),
+        sources = source_text,
+        feedback = if feedback.trim().is_empty() { "none" } else { &feedback },
+    );
+    ctx.progress(30, "Asking OpenCode to analyze research".into());
+    let (mut v, session_id, _meta) = opencode_json(ctx, &prompt, &format!("Research: {}", ctx.job.topic)).await?;
+    // Normalize and enforce traceability: confirmed claims without valid source refs are downgraded.
+    let mut claims = Vec::new();
+    if let Some(arr) = v.get("claims").and_then(|c| c.as_array()) {
+        for c in arr {
+            let claim = c.get("claim").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if claim.is_empty() {
+                continue;
+            }
+            let mut status = c.get("status").and_then(|x| x.as_str()).unwrap_or("unverified").to_lowercase();
+            if !["confirmed", "unverified", "contradiction"].contains(&status.as_str()) {
+                status = "unverified".into();
+            }
+            let refs: Vec<String> = c
+                .get("source_refs")
+                .and_then(|r| r.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).filter(|s| source_ids.contains(&s.to_string())).map(str::to_string).collect())
+                .unwrap_or_default();
+            if status == "confirmed" && refs.is_empty() {
+                status = "unverified".into();
+            }
+            claims.push(json!({
+                "claim": claim,
+                "status": status,
+                "source_refs": refs,
+                "notes": c.get("notes").and_then(|n| n.as_str()).unwrap_or("")
+            }));
+        }
+    }
+    if claims.is_empty() {
+        claims.push(json!({"claim": format!("No verified claims were returned for '{}'.", ctx.job.topic), "status": "unverified", "source_refs": [], "notes": "Model returned no usable claims"}));
+    }
+    let key_points: Vec<String> = v.get("key_points").and_then(|k| k.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let summary = v.get("summary").and_then(|s| s.as_str()).unwrap_or("Research summary unavailable").to_string();
+    let sensitive = ctx.job.sensitive || v.get("sensitive").and_then(|s| s.as_bool()).unwrap_or(false);
+    v = json!({
+        "summary": summary,
+        "key_points": key_points,
+        "claims": claims,
+        "sources": sources,
+        "sensitive": sensitive,
+        "notes": v.get("notes").and_then(|n| n.as_str()).unwrap_or(""),
+        "engine_mode": "live",
+        "generated_at": now_rfc3339(),
+    });
+    ctx.progress(90, "Saving research report".into());
+    let path = write_json(&ctx.temp_dir, "research.json", &v)?;
+    Ok(StageExecution {
+        artifacts: vec![artifact("research", "research.json", path, "application/json", json!({"summary": summary, "sensitive": sensitive}))],
+        ai_session_ref: Some(session_id),
+        logs: format!("Research generated via OpenCode with {} claims", claims_len(&v)),
+    })
+}
+
+fn claims_len(v: &Value) -> usize {
+    v.get("claims").and_then(|c| c.as_array()).map(|a| a.len()).unwrap_or(0)
+}
+
+async fn script(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let research_val = read_latest_json(ctx.db, &ctx.job.id, "research", "research.json")?;
+    let feedback = ctx.feedback.clone().unwrap_or_default();
+    let (mut value, session_id, logs) = if mode(ctx.job) == "simulated" {
+        let value = json!({
+            "title": ctx.job.topic.chars().take(80).collect::<String>(),
+            "description": format!("A simulated short explainer about {}.", ctx.job.topic),
+            "scenes": [
+                {
+                    "id": "scene-1",
+                    "narration": format!("Here is a quick simulated look at {}.", ctx.job.topic),
+                    "visual_concept": "Bold title card with an animated accent ring",
+                    "asset_requirements": [],
+                    "duration_seconds": 3.5,
+                    "source_refs": [],
+                    "on_screen_text": ctx.job.topic.chars().take(64).collect::<String>(),
+                    "audio_instructions": "Calm narration",
+                    "transition_instructions": "fade"
+                },
+                {
+                    "id": "scene-2",
+                    "narration": "This simulated workflow verifies checkpoints, reviews and recovery without generating factual claims.",
+                    "visual_concept": "Three stacked cards for research, script and render",
+                    "asset_requirements": [],
+                    "duration_seconds": 4.5,
+                    "source_refs": [],
+                    "on_screen_text": "Checkpoint. Review. Render.",
+                    "audio_instructions": "Calm narration",
+                    "transition_instructions": "slide"
+                },
+                {
+                    "id": "scene-3",
+                    "narration": "Switch the job to Live mode to produce real research, narration and a Hyperframes video.",
+                    "visual_concept": "Final call-to-action card",
+                    "asset_requirements": [],
+                    "duration_seconds": 4.0,
+                    "source_refs": [],
+                    "on_screen_text": "Switch to Live mode",
+                    "audio_instructions": "Calm narration",
+                    "transition_instructions": "fade"
+                }
+            ],
+            "engine_mode": "simulated",
+            "generated_at": now_rfc3339(),
+        });
+        (value, None, "Simulated script artifact created".to_string())
+    } else {
+        let source_ids: Vec<String> = research_val
+            .get("sources")
+            .and_then(|s| s.as_array())
+            .map(|a| a.iter().filter_map(|x| x.get("id").and_then(|i| i.as_str()).map(str::to_string)).collect())
+            .unwrap_or_default();
+        let research_text = serde_json::to_string(&research_val)?;
+        let prompt = format!(
+            r#"You are a short-form video scriptwriter. Turn the research below into a structured script and return STRICT JSON only.
+
+TOPIC: {topic}
+DESCRIPTION: {description}
+CATEGORIES: {categories}
+TARGET RESOLUTION/ASPECT: {resolution}
+REVIEWER FEEDBACK (address this if present): {feedback}
+
+RESEARCH JSON:
+{research}
+
+RULES:
+- Write 3-6 scenes. Each scene must be a self-contained narration beat suitable for Qwen3-TTS voice design.
+- Avoid filler, hype and fabricated facts. Do not invent statistics or sources.
+- "source_refs" may only contain source IDs that appear in the research sources list: {source_ids:?}.
+- narration should be natural spoken language, roughly 2.2-2.8 words per second. Keep each scene between 3 and 20 seconds.
+- "on_screen_text" is a short, punchy phrase (max ~8 words) shown on screen.
+- "visual_concept" describes the generated motion-graphic background for the scene. "asset_requirements" lists optional image/b-roll needs (strings).
+- Return JSON with this exact shape:
+{{
+  "title": "video title",
+  "description": "one-sentence summary",
+  "scenes": [
+    {{
+      "id": "scene-1",
+      "narration": "...",
+      "visual_concept": "...",
+      "asset_requirements": ["..."],
+      "duration_seconds": 6.0,
+      "source_refs": ["S1"],
+      "on_screen_text": "...",
+      "audio_instructions": "...",
+      "transition_instructions": "fade|slide|cut"
+    }}
+  ]
+}}"#,
+            topic = ctx.job.topic,
+            description = ctx.job.description,
+            categories = ctx.job.categories.join(", "),
+            resolution = ctx.job.resolution,
+            feedback = if feedback.trim().is_empty() { "none" } else { &feedback },
+            research = research_text,
+            source_ids = source_ids,
+        );
+        ctx.progress(25, "Asking OpenCode to write the script".into());
+        let (v, sid, _) = opencode_json(ctx, &prompt, &format!("Script: {}", ctx.job.topic)).await?;
+        // Normalize through ScriptScene validation.
+        let mut scenes: Vec<Value> = Vec::new();
+        if let Some(arr) = v.get("scenes").and_then(|s| s.as_array()) {
+            for (i, raw) in arr.iter().enumerate() {
+                let narration = raw.get("narration").and_then(|n| n.as_str()).unwrap_or("").trim().to_string();
+                if narration.is_empty() {
+                    continue;
+                }
+                let duration = raw.get("duration_seconds").and_then(|d| d.as_f64()).or_else(|| raw.get("duration").and_then(|d| d.as_f64())).unwrap_or_else(|| {
+                    (narration.split_whitespace().count() as f64 / 2.6).clamp(3.0, 20.0)
+                }).clamp(2.0, 25.0);
+                let refs: Vec<String> = raw
+                    .get("source_refs")
+                    .and_then(|r| r.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).filter(|s| source_ids.contains(&s.to_string())).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let reqs: Vec<String> = raw
+                    .get("asset_requirements")
+                    .and_then(|r| r.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let on_screen = raw.get("on_screen_text").and_then(|s| s.as_str()).unwrap_or("").trim().to_string();
+                scenes.push(json!({
+                    "id": raw.get("id").and_then(|s| s.as_str()).unwrap_or(&format!("scene-{}", i + 1)),
+                    "narration": narration,
+                    "visual_concept": raw.get("visual_concept").and_then(|s| s.as_str()).unwrap_or(""),
+                    "asset_requirements": reqs,
+                    "duration_seconds": duration,
+                    "source_refs": refs,
+                    "on_screen_text": if on_screen.is_empty() { format!("Scene {}", i + 1) } else { on_screen },
+                    "audio_instructions": raw.get("audio_instructions").and_then(|s| s.as_str()).unwrap_or(""),
+                    "transition_instructions": raw.get("transition_instructions").and_then(|s| s.as_str()).unwrap_or("fade"),
+                }));
+            }
+        }
+        if scenes.is_empty() {
+            return Err(StudioError::new("ai_invalid_script", "The model returned no usable script scenes")
+                .retryable(true)
+                .guidance("Retry the script stage."));
+        }
+        let value = json!({
+            "title": v.get("title").and_then(|t| t.as_str()).unwrap_or(&ctx.job.topic),
+            "description": v.get("description").and_then(|t| t.as_str()).unwrap_or(""),
+            "scenes": scenes,
+            "engine_mode": "live",
+            "generated_at": now_rfc3339(),
+        });
+        (value, Some(sid), format!("Script generated via OpenCode with {} scenes", scenes.len()))
+    };
+    // Validate normalized structure before saving.
+    let _ = parse_script_scenes(&value)?;
+    if let Some(t) = value.get("title").and_then(|t| t.as_str()) {
+        value["title"] = json!(t.chars().take(95).collect::<String>());
+    }
+    let path = write_json(&ctx.temp_dir, "script.json", &value)?;
+    ctx.progress(90, "Saving script".into());
+    Ok(StageExecution {
+        artifacts: vec![artifact("script", "script.json", path, "application/json", json!({"title": value["title"], "scenes": value["scenes"].as_array().map(|a| a.len()).unwrap_or(0)}))],
+        ai_session_ref: session_id,
+        logs,
+    })
+}
+
+async fn voice_persona_selection(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let value = json!({
+        "persona_id": ctx.job.voice_persona_id,
+        "persona_name": ctx.job.voice_persona_name,
+        "language": ctx.job.voice_language,
+        "instruct": ctx.job.voice_instruct,
+        "engine": "Qwen3-TTS VoiceDesign",
+        "model": setting(ctx.settings, "qwen.model", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"),
+        "capabilities": ["voice_design"],
+        "supported_parameters": ["text", "language", "instruct"],
+        "note": "Persona snapshot is stored with the job; changing the persona later does not silently change this job."
+    });
+    let path = write_json(&ctx.temp_dir, "voice_selection.json", &value)?;
+    Ok(StageExecution {
+        artifacts: vec![artifact("voice", "voice_selection.json", path, "application/json", json!({"persona": ctx.job.voice_persona_name}))],
+        ai_session_ref: None,
+        logs: format!("Voice persona '{}' selected", ctx.job.voice_persona_name),
+    })
+}
+
+async fn voice_sample(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let sample_path = ctx.temp_dir.join("voice_sample.wav");
+    let text = format!(
+        "Welcome to {}. This is a short sample of how your narrator will sound.",
+        ctx.job.topic.chars().take(70).collect::<String>()
+    );
+    if mode(ctx.job) == "simulated" {
+        ctx.progress(20, "Generating simulated sample audio".into());
+        ffmpeg::generate_silence(&sample_path, 2.5).await?;
+        ctx.progress(95, "Sample ready".into());
+        return Ok(StageExecution {
+            artifacts: vec![artifact("audio", "voice_sample.wav", sample_path, "audio/wav", json!({"simulated": true, "persona": ctx.job.voice_persona_name, "text": text}))],
+            ai_session_ref: None,
+            logs: "Simulated voice sample (silence) generated".into(),
+        });
+    }
+    ctx.progress(15, "Loading Qwen3-TTS VoiceDesign model for sample".into());
+    let out_dir = ctx.temp_dir.join("qwen_sample");
+    let result = qwen::synthesize_sample(ctx.paths, ctx.settings, &ctx.job.voice_language, &ctx.job.voice_instruct, &text, &out_dir).await?;
+    let produced = result.files.first().ok_or_else(|| StudioError::new("tts_empty_output", "Qwen TTS returned no sample file").retryable(true))?;
+    std::fs::copy(&produced.path, &sample_path)?;
+    ctx.progress(95, "Sample ready".into());
+    Ok(StageExecution {
+        artifacts: vec![artifact("audio", "voice_sample.wav", sample_path, "audio/wav", json!({"simulated": false, "persona": ctx.job.voice_persona_name, "sample_rate": result.sample_rate, "text": text}))],
+        ai_session_ref: None,
+        logs: format!("Qwen3-TTS VoiceDesign sample generated in {:.1}s", result.seconds),
+    })
+}
+
+async fn narration(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let script_val = read_latest_json(ctx.db, &ctx.job.id, "script", "script.json")?;
+    let scenes = parse_script_scenes(&script_val)?;
+    let scenes_dir = ctx.temp_dir.join("scenes");
+    std::fs::create_dir_all(&scenes_dir)?;
+    let mut audio_files: Vec<String> = Vec::new();
+    let mut manifest_scenes: Vec<Value> = Vec::new();
+    let mut cursor = 0.0f64;
+    if mode(ctx.job) == "simulated" {
+        for (i, sc) in scenes.iter().enumerate() {
+            let path = scenes_dir.join(format!("{:03}.wav", i + 1));
+            ctx.progress((10 + (i * 70 / scenes.len().max(1))) as u8, format!("Generating simulated narration for {}", sc.id));
+            ffmpeg::generate_silence(&path, sc.duration_seconds).await?;
+            let dur = ffmpeg::probe_duration(&path).await.unwrap_or(sc.duration_seconds);
+            manifest_scenes.push(json!({"id": sc.id, "narration": sc.narration, "start_secs": cursor, "duration_secs": dur, "on_screen_text": sc.on_screen_text}));
+            cursor += dur;
+            audio_files.push(path.to_string_lossy().to_string());
+        }
+        ctx.progress(85, "Concatenating narration audio".into());
+        let narration_path = ctx.temp_dir.join("narration.wav");
+        ffmpeg::concat_wavs(&audio_files, &narration_path, false).await?;
+        let total = ffmpeg::probe_duration(&narration_path).await.unwrap_or(cursor);
+        let manifest = json!({"scenes": manifest_scenes, "total_duration": total, "engine_mode": "simulated", "voice_persona": ctx.job.voice_persona_name, "language": ctx.job.voice_language, "sample_rate": 48000});
+        let manifest_path = write_json(&ctx.temp_dir, "narration_manifest.json", &manifest)?;
+        ctx.progress(98, "Narration ready".into());
+        return Ok(StageExecution {
+            artifacts: vec![
+                artifact("audio", "narration.wav", narration_path, "audio/wav", json!({"simulated": true, "duration_secs": total, "scenes": scenes.len()})),
+                artifact("data", "narration_manifest.json", manifest_path, "application/json", json!({"scenes": scenes.len(), "duration_secs": total})),
+            ],
+            ai_session_ref: None,
+            logs: format!("Simulated narration generated for {} scenes ({:.1}s)", scenes.len(), total),
+        });
+    }
+    ctx.progress(10, "Starting Qwen3-TTS narration worker".into());
+    let scene_pairs: Vec<(String, String)> = scenes.iter().map(|s| (s.id.clone(), s.narration.clone())).collect();
+    let out_dir = ctx.temp_dir.join("qwen_scenes");
+    let result = qwen::synthesize_scenes(
+        ctx.paths,
+        ctx.settings,
+        &ctx.job.voice_language,
+        &ctx.job.voice_instruct,
+        &scene_pairs,
+        &out_dir,
+        ctx.progress,
+    )
+    .await?;
+    for (i, sc) in scenes.iter().enumerate() {
+        let file = result
+            .files
+            .iter()
+            .find(|f| f.id == sc.id)
+            .or_else(|| result.files.get(i))
+            .ok_or_else(|| StudioError::new("tts_empty_output", format!("Qwen TTS returned no audio for scene {}", sc.id)).retryable(true))?;
+        let dur = ffmpeg::probe_duration(Path::new(&file.path)).await.unwrap_or(sc.duration_seconds);
+        manifest_scenes.push(json!({"id": sc.id, "narration": sc.narration, "start_secs": cursor, "duration_secs": dur, "on_screen_text": sc.on_screen_text}));
+        cursor += dur;
+        audio_files.push(file.path.clone());
+    }
+    ctx.progress(90, "Concatenating narration audio".into());
+    let narration_path = ctx.temp_dir.join("narration.wav");
+    ffmpeg::concat_wavs(&audio_files, &narration_path, false).await?;
+    let total = ffmpeg::probe_duration(&narration_path).await.unwrap_or(cursor);
+    let manifest = json!({"scenes": manifest_scenes, "total_duration": total, "engine_mode": "live", "voice_persona": ctx.job.voice_persona_name, "language": ctx.job.voice_language, "sample_rate": 48000});
+    let manifest_path = write_json(&ctx.temp_dir, "narration_manifest.json", &manifest)?;
+    ctx.progress(98, "Narration ready".into());
+    Ok(StageExecution {
+        artifacts: vec![
+            artifact("audio", "narration.wav", narration_path, "audio/wav", json!({"simulated": false, "duration_secs": total, "scenes": scenes.len(), "voice_persona": ctx.job.voice_persona_name})),
+            artifact("data", "narration_manifest.json", manifest_path, "application/json", json!({"scenes": scenes.len(), "duration_secs": total})),
+        ],
+        ai_session_ref: None,
+        logs: format!("Qwen3-TTS VoiceDesign narration generated for {} scenes in {:.1}s", scenes.len(), result.seconds),
+    })
+}
+
+async fn asset_discovery(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let script_val = read_latest_json(ctx.db, &ctx.job.id, "script", "script.json")?;
+    let scenes = parse_script_scenes(&script_val)?;
+    let assets = ctx.db.list_assets()?;
+    let job_tag = format!("job:{}", &ctx.job.id[..ctx.job.id.len().min(8)]);
+    let library: Vec<Value> = assets
+        .iter()
+        .filter(|a| a.tags.iter().any(|t| t == &job_tag))
+        .map(|a| json!({"asset_id": a.id, "filename": a.filename, "mime": a.mime, "tags": a.tags, "license": a.license, "license_status": a.license_status}))
+        .collect();
+    let requirements: Vec<Value> = scenes
+        .iter()
+        .map(|s| json!({"scene_id": s.id, "requirements": s.asset_requirements, "visual_concept": s.visual_concept}))
+        .collect();
+    let value = json!({
+        "required": requirements,
+        "provided_urls": ctx.job.asset_urls,
+        "library_assets_for_job": library,
+        "job_tag": job_tag,
+        "license_policy": "Unknown/unverified licenses are marked and require human review before publishing.",
+        "engine_mode": mode(ctx.job),
+    });
+    let path = write_json(&ctx.temp_dir, "asset_plan.json", &value)?;
+    Ok(StageExecution {
+        artifacts: vec![artifact("assets", "asset_plan.json", path, "application/json", json!({"provided_urls": ctx.job.asset_urls.len(), "library_assets": library.len()}))],
+        ai_session_ref: None,
+        logs: format!("Asset plan created: {} scenes, {} provided URLs, {} library assets tagged for this job", scenes.len(), ctx.job.asset_urls.len(), library.len()),
+    })
+}
+
+async fn asset_acquisition(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let job_tag = format!("job:{}", &ctx.job.id[..ctx.job.id.len().min(8)]);
+    let mut acquired: Vec<Value> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    // Existing library assets explicitly tagged for this job are always included.
+    for a in ctx.db.list_assets()? {
+        if a.tags.iter().any(|t| t == &job_tag) {
+            seen_ids.insert(a.id.clone());
+            acquired.push(json!({"asset_id": a.id, "filename": a.filename, "path": a.path, "mime": a.mime, "source_url": a.source_url, "tags": a.tags, "license": a.license, "license_status": a.license_status}));
+        }
+    }
+    if mode(ctx.job) == "simulated" {
+        for url in &ctx.job.asset_urls {
+            acquired.push(json!({"asset_id": Value::Null, "filename": "simulated-unfetched", "path": Value::Null, "mime": "application/octet-stream", "source_url": url, "tags": [job_tag], "license": "unknown", "license_status": "unverified", "simulated": true}));
+        }
+    } else if !ctx.job.asset_urls.is_empty() {
+        let manager = DownloadManager::new(ctx.paths.clone(), ctx.db.clone());
+        for (idx, url) in ctx.job.asset_urls.iter().enumerate() {
+            // Reuse a previously downloaded asset with the same source URL.
+            if let Some(existing) = ctx.db.list_assets()?.into_iter().find(|a| a.source_url.as_deref() == Some(url.as_str())) {
+                if seen_ids.insert(existing.id.clone()) {
+                    acquired.push(json!({"asset_id": existing.id, "filename": existing.filename, "path": existing.path, "mime": existing.mime, "source_url": existing.source_url, "tags": existing.tags, "license": existing.license, "license_status": existing.license_status}));
+                }
+                continue;
+            }
+            ctx.progress((15 + idx * 60 / ctx.job.asset_urls.len().max(1)) as u8, format!("Downloading asset {}/{}", idx + 1, ctx.job.asset_urls.len()));
+            let rec = manager.start_download(url, vec![job_tag.clone()], None, false).await?;
+            if rec.status == "needs_confirmation" {
+                return Err(StudioError::new(
+                    "asset_confirmation_required",
+                    format!("Asset download requires explicit confirmation: {}", rec.error.clone().unwrap_or_default()),
+                )
+                .guidance("Open Asset Library, add this URL with 'Confirm large download' enabled, tag it with the job tag, then retry this stage."));
+            }
+            let mut current = rec.clone();
+            let started = std::time::Instant::now();
+            loop {
+                if let Some(d) = ctx.db.get_download(&rec.id)? {
+                    current = d;
+                }
+                match current.status.as_str() {
+                    "completed" => break,
+                    "failed" | "needs_confirmation" => {
+                        return Err(StudioError::new(
+                            if current.status == "needs_confirmation" { "asset_confirmation_required" } else { "download_failed" },
+                            current.error.clone().unwrap_or_else(|| "Asset download failed".into()),
+                        )
+                        .retryable(current.status == "failed")
+                        .guidance("Check the URL or use Asset Library to download and tag the asset, then retry this stage."));
+                    }
+                    _ => {
+                        if started.elapsed() > std::time::Duration::from_secs(1800) {
+                            return Err(StudioError::new("download_timeout", "Asset download timed out").retryable(true));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    }
+                }
+            }
+            if let Some(asset_id) = current.asset_id {
+                if let Some(a) = ctx.db.get_asset(&asset_id)? {
+                    if seen_ids.insert(a.id.clone()) {
+                        acquired.push(json!({"asset_id": a.id, "filename": a.filename, "path": a.path, "mime": a.mime, "source_url": a.source_url, "tags": a.tags, "license": a.license, "license_status": a.license_status}));
+                    }
+                }
+            }
+        }
+    }
+    let value = json!({"assets": acquired, "job_tag": job_tag, "engine_mode": mode(ctx.job), "note": "License status is 'unverified' unless declared by the user."});
+    let path = write_json(&ctx.temp_dir, "acquired_assets.json", &value)?;
+    Ok(StageExecution {
+        artifacts: vec![artifact("assets", "acquired_assets.json", path, "application/json", json!({"assets": acquired.len()}))],
+        ai_session_ref: None,
+        logs: format!("Asset acquisition complete: {} assets available", acquired.len()),
+    })
+}
+
+async fn media_preparation(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let narration_path = latest_path(ctx.db, &ctx.job.id, "audio", "narration.wav")?;
+    let narration_manifest = read_latest_json(ctx.db, &ctx.job.id, "data", "narration_manifest.json")?;
+    let normalized = ctx.temp_dir.join("narration_48k.wav");
+    ctx.progress(20, "Normalizing narration with FFmpeg".into());
+    ffmpeg::normalize_narration(&narration_path, &normalized).await?;
+    let total = ffmpeg::probe_duration(&normalized).await?;
+    let (res_flag, width, height) = hyperframe::resolution_dims(&ctx.job.resolution);
+    let fps: u32 = setting(ctx.settings, "hyperframes.fps", "30").parse().unwrap_or(30);
+    let scenes = narration_manifest.get("scenes").cloned().unwrap_or(json!([]));
+    let manifest = json!({
+        "scenes": scenes,
+        "narration_manifest": narration_manifest,
+        "duration_secs": total,
+        "audio": "narration_48k.wav",
+        "resolution": res_flag,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "sample_rate": 48000,
+        "channels": 2,
+        "engine_mode": mode(ctx.job),
+    });
+    let manifest_path = write_json(&ctx.temp_dir, "media_manifest.json", &manifest)?;
+    ctx.progress(95, "Media manifest ready".into());
+    Ok(StageExecution {
+        artifacts: vec![
+            artifact("audio", "narration_48k.wav", normalized, "audio/wav", json!({"duration_secs": total, "normalized": true})),
+            artifact("media", "media_manifest.json", manifest_path, "application/json", json!({"duration_secs": total, "width": width, "height": height, "fps": fps})),
+        ],
+        ai_session_ref: None,
+        logs: format!("Narration normalized to 48 kHz stereo ({:.2}s), target {width}x{height}@{fps}fps", total),
+    })
+}
+
+async fn hyperframe_prepare(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let script_val = read_latest_json(ctx.db, &ctx.job.id, "script", "script.json")?;
+    let scenes = parse_script_scenes(&script_val)?;
+    let media = read_latest_json(ctx.db, &ctx.job.id, "media", "media_manifest.json")?;
+    let acquired = read_latest_json(ctx.db, &ctx.job.id, "assets", "acquired_assets.json")?;
+    let audio_path = latest_path(ctx.db, &ctx.job.id, "audio", "narration_48k.wav")?;
+    let (res_flag, width, height) = hyperframe::resolution_dims(&ctx.job.resolution);
+    let fps: u32 = setting(ctx.settings, "hyperframes.fps", "30").parse().unwrap_or(30);
+    let media_scenes = media.get("scenes").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    let images: Vec<PathBuf> = acquired
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|a| a.get("mime").and_then(|m| m.as_str()).map(|m| m.starts_with("image/")).unwrap_or(false))
+                .filter_map(|a| a.get("path").and_then(|p| p.as_str()).map(PathBuf::from))
+                .filter(|p| p.is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut comp_scenes = Vec::new();
+    let mut image_sources: Vec<Option<PathBuf>> = Vec::new();
+    for (i, sc) in scenes.iter().enumerate() {
+        let dur = media_scenes
+            .get(i)
+            .and_then(|m| m.get("duration_secs"))
+            .and_then(|d| d.as_f64())
+            .unwrap_or(sc.duration_seconds)
+            .max(0.5);
+        let on_screen = if sc.on_screen_text.trim().is_empty() { format!("Scene {}", i + 1) } else { sc.on_screen_text.clone() };
+        let concept: String = sc.visual_concept.chars().take(150).collect();
+        comp_scenes.push(hyperframe::CompositionScene {
+            id: sc.id.clone(),
+            narration: sc.narration.clone(),
+            visual_concept: concept,
+            on_screen_text: on_screen,
+            duration_secs: dur,
+            image: None,
+        });
+        image_sources.push(if images.is_empty() { None } else { Some(images[i % images.len()].clone()) });
+    }
+    let title = script_val.get("title").and_then(|t| t.as_str()).unwrap_or(&ctx.job.topic).to_string();
+    let spec = hyperframe::CompositionSpec {
+        title: title.clone(),
+        scenes: comp_scenes,
+        narration_path: Some(audio_path.to_string_lossy().to_string()),
+        width,
+        height,
+        fps,
+        accent_index: (sha256_str(&ctx.job.id).as_bytes()[0] as u32) % 4,
+    };
+    ctx.progress(15, "Generating versioned Hyperframes project".into());
+    let project_dir = hyperframe::next_project_dir(&ctx.paths.projects_dir, &ctx.job.id)?;
+    let info = hyperframe::generate_project(&project_dir, &spec, &ctx.paths.gsap_js, &image_sources)?;
+    let (project_hash, file_count) = hyperframe::hash_project_tree(&project_dir)?;
+    let manifest = json!({
+        "project_dir": project_dir.to_string_lossy(),
+        "project_hash": project_hash,
+        "file_count": file_count,
+        "title": title,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "resolution": res_flag,
+        "duration_secs": media.get("duration_secs"),
+        "scene_count": scenes.len(),
+        "images_used": image_sources.iter().filter(|i| i.is_some()).count(),
+        "generated_at": now_rfc3339(),
+        "info": info,
+    });
+    let path = write_json(&ctx.temp_dir, "hyperframe_project.json", &manifest)?;
+    ctx.progress(95, "Hyperframes project ready".into());
+    Ok(StageExecution {
+        artifacts: vec![artifact("project", "hyperframe_project.json", path, "application/json", json!({"project_dir": project_dir, "project_hash": project_hash, "version_dir": project_dir.file_name().and_then(|s| s.to_str()).unwrap_or("v1")}))],
+        ai_session_ref: None,
+        logs: format!("Hyperframes project created at {} ({} files, hash {})", project_dir.display(), file_count, &project_hash[..12]),
+    })
+}
+
+async fn render(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let project = read_latest_json(ctx.db, &ctx.job.id, "project", "hyperframe_project.json")?;
+    let project_dir = PathBuf::from(project.get("project_dir").and_then(|p| p.as_str()).ok_or_else(|| StudioError::new("invalid_project", "Project manifest has no project_dir"))?);
+    if !project_dir.exists() {
+        return Err(StudioError::new("hyperframe_project_missing", "Hyperframes project directory is missing")
+            .guidance("Rerun Hyperframe prepare to create a new project version."));
+    }
+    let previous_hash = project.get("project_hash").and_then(|h| h.as_str()).unwrap_or("").to_string();
+    let (current_hash, _) = hyperframe::hash_project_tree(&project_dir)?;
+    let external_changes = current_hash != previous_hash;
+    let media = read_latest_json(ctx.db, &ctx.job.id, "media", "media_manifest.json")?;
+    let res_flag = media.get("resolution").and_then(|r| r.as_str()).unwrap_or("landscape").to_string();
+    let width = media.get("width").and_then(|w| w.as_u64()).unwrap_or(1920) as u32;
+    let height = media.get("height").and_then(|h| h.as_u64()).unwrap_or(1080) as u32;
+    let fps: u32 = setting(ctx.settings, "hyperframes.fps", "30").parse().unwrap_or(30);
+    let output = ctx.temp_dir.join("render.mp4");
+    let mut logs = String::new();
+    if mode(ctx.job) == "simulated" {
+        ctx.progress(20, "Generating simulated render with FFmpeg".into());
+        ffmpeg::generate_test_video(&output, width, height).await?;
+        ctx.progress(95, "Simulated render ready".into());
+        logs = "Simulated render generated with FFmpeg (not Hyperframes)".into();
+    } else {
+        let bin = setting(ctx.settings, "hyperframes.bin", "hyperframes");
+        let quality = setting(ctx.settings, "hyperframes.quality", "looks");
+        let timeout: u64 = setting(ctx.settings, "render.timeout_seconds", "900").parse().unwrap_or(900);
+        ctx.progress(5, "Starting Hyperframes render".into());
+        let result = hyperframe::render_project(bin, &project_dir, &output, &res_flag, fps, quality, timeout, ctx.progress).await?;
+        logs = result.logs;
+        ctx.progress(98, "Render complete".into());
+    }
+    let duration = ffmpeg::probe_duration(&output).await.unwrap_or(0.0);
+    let metadata = json!({
+        "simulated": mode(ctx.job) == "simulated",
+        "project_dir": project_dir,
+        "project_hash": current_hash,
+        "prepare_project_hash": previous_hash,
+        "external_project_changes": external_changes,
+        "duration_secs": duration,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "resolution": res_flag,
+        "quality": setting(ctx.settings, "hyperframes.quality", "looks"),
+        "rendered_at": now_rfc3339(),
+    });
+    let logs_out = if external_changes {
+        format!("{logs}\nExternal changes detected in Hyperframes project (hash {} -> {}). Render used the edited project without overwriting it.", &previous_hash[..previous_hash.len().min(12)], &current_hash[..current_hash.len().min(12)])
+    } else {
+        logs
+    };
+    Ok(StageExecution {
+        artifacts: vec![artifact("video", "render.mp4", output, "video/mp4", metadata)],
+        ai_session_ref: None,
+        logs: logs_out,
+    })
+}
+
+async fn metadata(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let script_val = read_latest_json(ctx.db, &ctx.job.id, "script", "script.json")?;
+    let research_val = read_latest_json(ctx.db, &ctx.job.id, "research", "research.json").ok();
+    let feedback = ctx.feedback.clone().unwrap_or_default();
+    let visibility = setting(ctx.settings, "youtube.visibility", "unlisted");
+    let category_id = setting(ctx.settings, "youtube.category_id", "28");
+    let scenes = parse_script_scenes(&script_val)?;
+    let (mut value, session_id, logs) = if mode(ctx.job) == "simulated" {
+        let mut chapters = Vec::new();
+        let mut cursor = 0.0;
+        for (i, sc) in scenes.iter().enumerate() {
+            chapters.push(json!({"time": format_time(cursor), "title": if sc.on_screen_text.trim().is_empty() { format!("Scene {}", i + 1) } else { sc.on_screen_text.clone() }}));
+            cursor += sc.duration_seconds;
+        }
+        let title = script_val.get("title").and_then(|t| t.as_str()).unwrap_or(&ctx.job.topic).chars().take(95).collect::<String>();
+        let value = json!({
+            "title": title,
+            "description": format!("{}\n\nSimulated metadata generated locally. No video was uploaded.", script_val.get("description").and_then(|d| d.as_str()).unwrap_or("")),
+            "tags": ["simulated", "youtube studio"],
+            "chapters": chapters,
+            "category_id": category_id,
+            "visibility": visibility,
+            "simulated": true,
+        });
+        (value, None, "Simulated metadata generated".to_string())
+    } else {
+        let research_text = research_val.as_ref().map(|r| serde_json::to_string(r).unwrap_or_default()).unwrap_or_default();
+        let script_text = serde_json::to_string(&script_val)?;
+        let prompt = format!(
+            r#"You are the publishing metadata editor for a YouTube video. Return STRICT JSON only.
+
+TOPIC: {topic}
+RESOLUTION: {resolution}
+REVIEWER FEEDBACK (address if present): {feedback}
+RESEARCH BRIEF: {research}
+SCRIPT JSON: {script}
+
+RULES:
+- Title: accurate, compelling, under 90 characters, no clickbait or fabricated claims.
+- Description: 2-4 short paragraphs, then a "Chapters:" section with timestamps (0:00, ...) matching the scene order and durations.
+- Tags: 6-12 relevant tags.
+- Do not claim anything the script does not support.
+- Return JSON: {{"title":"...","description":"...","tags":["..."],"chapters":[{{"time":"0:00","title":"..."}}]}}"#,
+            topic = ctx.job.topic,
+            resolution = ctx.job.resolution,
+            feedback = if feedback.trim().is_empty() { "none" } else { &feedback },
+            research = research_text,
+            script = script_text,
+        );
+        ctx.progress(25, "Asking OpenCode for publishing metadata".into());
+        let (v, sid, _) = opencode_json(ctx, &prompt, &format!("Metadata: {}", ctx.job.topic)).await?;
+        let title = v.get("title").and_then(|t| t.as_str()).unwrap_or(&ctx.job.topic).chars().take(95).collect::<String>();
+        let description = v.get("description").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        let tags: Vec<String> = v.get("tags").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).take(15).collect()).unwrap_or_default();
+        let chapters = v.get("chapters").cloned().unwrap_or(json!([]));
+        let value = json!({"title": title, "description": description, "tags": tags, "chapters": chapters, "category_id": category_id, "visibility": visibility, "simulated": false});
+        (value, Some(sid), "Publishing metadata generated via OpenCode".to_string())
+    };
+    let title = value.get("title").and_then(|t| t.as_str()).unwrap_or(&ctx.job.topic).to_string();
+    let path = write_json(&ctx.temp_dir, "metadata.json", &value)?;
+    ctx.progress(90, "Metadata ready".into());
+    Ok(StageExecution {
+        artifacts: vec![artifact("metadata", "metadata.json", path, "application/json", json!({"title": title, "visibility": visibility}))],
+        ai_session_ref: session_id,
+        logs,
+    })
+}
+
+fn format_time(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+async fn thumbnail(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let metadata = read_latest_json(ctx.db, &ctx.job.id, "metadata", "metadata.json")?;
+    let script_val = read_latest_json(ctx.db, &ctx.job.id, "script", "script.json")?;
+    let title = metadata.get("title").and_then(|t| t.as_str()).unwrap_or(&ctx.job.topic).to_string();
+    let subtitle = script_val.get("description").and_then(|d| d.as_str()).unwrap_or("").chars().take(90).collect::<String>();
+    let output = ctx.temp_dir.join("thumbnail.png");
+    let script_path = ctx.paths.python_worker.parent().map(|p| p.join("thumbnail.py")).unwrap_or_else(|| PathBuf::from("thumbnail.py"));
+    if !script_path.exists() {
+        return Err(StudioError::new("thumbnail_script_missing", format!("Thumbnail generator not found at {}", script_path.display())));
+    }
+    // Use an image asset as the background if one is available.
+    let mut bg: Option<String> = None;
+    if let Ok(acquired) = read_latest_json(ctx.db, &ctx.job.id, "assets", "acquired_assets.json") {
+        if let Some(arr) = acquired.get("assets").and_then(|a| a.as_array()) {
+            for a in arr {
+                let is_image = a.get("mime").and_then(|m| m.as_str()).map(|m| m.starts_with("image/")).unwrap_or(false);
+                if is_image {
+                    if let Some(p) = a.get("path").and_then(|p| p.as_str()) {
+                        if Path::new(p).is_file() {
+                            bg = Some(p.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut cmd = tokio::process::Command::new("python3");
+    cmd.arg(&script_path)
+        .arg("--title").arg(&title)
+        .arg("--subtitle").arg(&subtitle)
+        .arg("--output").arg(&output)
+        .arg("--width").arg("1280")
+        .arg("--height").arg("720");
+    if let Some(b) = &bg {
+        cmd.arg("--background").arg(b);
+    }
+    let out = cmd.kill_on_drop(true).output().await.map_err(|e| {
+        StudioError::new("thumbnail_failed", format!("Could not start python3 thumbnail generator: {e}"))
+            .guidance("Make sure python3 with Pillow is available.")
+    })?;
+    if !out.status.success() {
+        return Err(StudioError::new("thumbnail_failed", format!("Thumbnail generator failed: {}", String::from_utf8_lossy(&out.stderr).chars().take(500).collect::<String>())).retryable(true));
+    }
+    ctx.progress(95, "Thumbnail generated".into());
+    Ok(StageExecution {
+        artifacts: vec![artifact("image", "thumbnail.png", output, "image/png", json!({"width": 1280, "height": 720, "title": title, "background_asset": bg}))],
+        ai_session_ref: None,
+        logs: "Thumbnail rendered with Pillow".into(),
+    })
+}
+
+async fn upload(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    // Hard gate: a current explicit human approval bound to the exact render/metadata/thumbnail is mandatory.
+    let approval = latest_valid_final_approval(ctx.db, &ctx.job.id)?.ok_or_else(|| {
+        StudioError::new("publishing_approval_invalid", "Final publishing approval is missing, stale, or invalidated")
+            .guidance("Approve the final publishing review again after the render, metadata or thumbnail changes.")
+    })?;
+    let video_path = latest_path(ctx.db, &ctx.job.id, "video", "render.mp4")?;
+    let thumb_path = latest_path(ctx.db, &ctx.job.id, "image", "thumbnail.png")?;
+    let metadata = read_latest_json(ctx.db, &ctx.job.id, "metadata", "metadata.json")?;
+    let title = metadata.get("title").and_then(|t| t.as_str()).unwrap_or(&ctx.job.topic).to_string();
+    let description = metadata.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string();
+    let tags: Vec<String> = metadata.get("tags").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let category_id = metadata.get("category_id").and_then(|c| c.as_str()).unwrap_or("28").to_string();
+    let visibility = metadata.get("visibility").and_then(|v| v.as_str()).unwrap_or("unlisted").to_string();
+    let approval_id = approval.id.clone();
+    if mode(ctx.job) == "simulated" {
+        let receipt = json!({
+            "simulated": true,
+            "video_id": format!("SIMULATED-{}", &ctx.job.id[..ctx.job.id.len().min(8)]),
+            "url": "",
+            "visibility": visibility,
+            "title": title,
+            "uploaded_at": now_rfc3339(),
+            "video_path": video_path.to_string_lossy(),
+            "thumbnail_uploaded": true,
+            "approval_id": approval_id,
+            "note": "SIMULATED upload: no request was sent to YouTube."
+        });
+        let path = write_json(&ctx.temp_dir, "upload_receipt.json", &receipt)?;
+        ctx.progress(95, "Simulated upload receipt created".into());
+        return Ok(StageExecution {
+            artifacts: vec![artifact("publish", "upload_receipt.json", path, "application/json", json!({"simulated": true, "video_id": receipt["video_id"], "visibility": visibility}))],
+            ai_session_ref: None,
+            logs: "Simulated upload receipt created (no YouTube request)".into(),
+        });
+    }
+    let client_secret = ctx.settings.get("youtube.client_secret_path").map(|s| s.as_str()).unwrap_or("");
+    let timeout: u64 = setting(ctx.settings, "youtube.timeout_seconds", "1800").parse().unwrap_or(1800);
+    ctx.progress(5, "Starting YouTube resumable upload".into());
+    let receipt = youtube::upload_video(
+        ctx.paths,
+        client_secret,
+        &video_path,
+        Some(&thumb_path),
+        &title,
+        &description,
+        &tags,
+        &category_id,
+        &visibility,
+        timeout,
+        ctx.progress,
+    )
+    .await?;
+    let mut receipt = receipt;
+    receipt["approval_id"] = json!(approval_id);
+    let path = write_json(&ctx.temp_dir, "upload_receipt.json", &receipt)?;
+    let video_id = receipt.get("video_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    Ok(StageExecution {
+        artifacts: vec![artifact("publish", "upload_receipt.json", path, "application/json", json!({"simulated": false, "video_id": video_id, "visibility": visibility, "url": receipt.get("url")}))],
+        ai_session_ref: None,
+        logs: format!("Uploaded to YouTube as video {video_id} ({visibility}) with thumbnail_uploaded={}", receipt.get("thumbnail_uploaded").and_then(|v| v.as_bool()).unwrap_or(false)),
+    })
+}
+
+async fn publication_confirmation(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let receipt = read_latest_json(ctx.db, &ctx.job.id, "publish", "upload_receipt.json")?;
+    let video_id = receipt.get("video_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let simulated = receipt.get("simulated").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut confirmation = if simulated {
+        json!({
+            "confirmed": true,
+            "simulated": true,
+            "video_id": video_id,
+            "url": receipt.get("url"),
+            "visibility": receipt.get("visibility"),
+            "confirmed_at": now_rfc3339(),
+            "note": "Simulated publication confirmation. No YouTube video exists.",
+        })
+    } else {
+        let client_secret = ctx.settings.get("youtube.client_secret_path").map(|s| s.as_str()).unwrap_or("");
+        ctx.progress(40, "Verifying uploaded video with YouTube Data API".into());
+        let verification = youtube::verify_video(ctx.paths, client_secret, &video_id).await?;
+        let found = verification.get("found").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !found {
+            return Err(StudioError::new("publication_not_confirmed", format!("YouTube did not return video {video_id} during verification"))
+                .retryable(true)
+                .guidance("The video may still be processing. Retry this stage in a minute."));
+        }
+        json!({
+            "confirmed": true,
+            "simulated": false,
+            "video_id": video_id,
+            "url": format!("https://www.youtube.com/watch?v={video_id}"),
+            "visibility": receipt.get("visibility"),
+            "confirmed_at": now_rfc3339(),
+            "verification": verification,
+        })
+    };
+    if let Some(obj) = confirmation.as_object_mut() {
+        obj.insert("title".into(), receipt.get("title").cloned().unwrap_or(Value::Null));
+        obj.insert("approval_id".into(), receipt.get("approval_id").cloned().unwrap_or(Value::Null));
+    }
+    let path = write_json(&ctx.temp_dir, "publication.json", &confirmation)?;
+    Ok(StageExecution {
+        artifacts: vec![artifact("publish", "publication.json", path, "application/json", json!({"simulated": simulated, "video_id": video_id, "confirmed": true}))],
+        ai_session_ref: None,
+        logs: if simulated { "Simulated publication confirmed".into() } else { format!("Publication confirmed for YouTube video {video_id}") },
+    })
+}
+
+pub async fn execute_automatic(ctx: ExecContext<'_>) -> StudioResult<StageExecution> {
+    match StageId::parse(&ctx.stage.stage_id).ok_or_else(|| StudioError::internal("Unknown stage"))? {
+        StageId::JobCreation => job_creation(&ctx).await,
+        StageId::Research => research(&ctx).await,
+        StageId::Script => script(&ctx).await,
+        StageId::VoicePersonaSelection => voice_persona_selection(&ctx).await,
+        StageId::VoiceSample => voice_sample(&ctx).await,
+        StageId::Narration => narration(&ctx).await,
+        StageId::AssetDiscovery => asset_discovery(&ctx).await,
+        StageId::AssetAcquisition => asset_acquisition(&ctx).await,
+        StageId::MediaPreparation => media_preparation(&ctx).await,
+        StageId::HyperframePrepare => hyperframe_prepare(&ctx).await,
+        StageId::Render => render(&ctx).await,
+        StageId::Metadata => metadata(&ctx).await,
+        StageId::Thumbnail => thumbnail(&ctx).await,
+        StageId::Upload => upload(&ctx).await,
+        StageId::PublicationConfirmation => publication_confirmation(&ctx).await,
+        other => Err(StudioError::internal(format!("Stage {} is not an automatic stage", other.id()))),
+    }
+}
+
+/// Look up a persona for sample generation; kept here to centralize persona access.
+pub fn persona_for_job(db: &Database, job: &Job) -> StudioResult<Option<VoicePersona>> {
+    if let Some(id) = &job.voice_persona_id {
+        if let Some(p) = db.get_persona(id)? {
+            return Ok(Some(p));
+        }
+    }
+    Ok(db.list_personas()?.into_iter().find(|p| p.is_default))
+}
+
+/// Placeholder to keep unused imports intentional if features evolve.
+#[allow(dead_code)]
+fn _touch(_: DownloadRecord, _: &dyn Fn(u8, String)) {}
