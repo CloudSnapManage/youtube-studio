@@ -30,6 +30,7 @@ Initial local-first YouTube production studio.
 - Cron next-run computation double-advanced when skipping hours; `daily_at_time` now returns the correct next day.
 - Filename sanitization test aligned with actual output (no path traversal or separators).
 - Qwen worker now imports `qwen_tts` directly; removed an incompatible compatibility shim that assumed a newer `transformers` API (verified against transformers 4.57.3).
+- Production Workspace polling no longer rebuilds the DOM every 2.5 s (which restarted video/audio playback and wiped unsaved review feedback). Polling now skips unchanged data, pauses repainting while media is playing or a form field is focused, and preserves media position/playback and feedback across explicit refreshes. Added cache-busting query strings to frontend assets.
 
 ### Known limitations
 

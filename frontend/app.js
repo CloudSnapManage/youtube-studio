@@ -20,6 +20,7 @@
     view: 'dashboard',
     jobId: null,
     job: null,
+    jobFingerprint: null,
     selectedStage: null,
     pollTimer: null,
     pollFn: null,
@@ -134,6 +135,11 @@
     const parts = hash.split('/').filter(Boolean);
     let view = parts[0] || 'dashboard';
     if (view === 'job' && parts[1]) {
+      if (state.jobId !== parts[1]) {
+        state.job = null;
+        state.selectedStage = null;
+        state.jobFingerprint = null;
+      }
       state.view = 'job';
       state.jobId = parts[1];
     } else if (TITLES[view]) {
@@ -306,27 +312,65 @@
 
   async function renderJob(view) {
     if (!state.job) view.innerHTML = '<div class="loading"><span class="spinner"></span>Loading production…</div>';
-    await loadJob(true);
-    startPolling(() => loadJob(false), 2500);
+    await loadJob(true, true);
+    startPolling(() => loadJob(false, false), 2500);
   }
 
-  async function loadJob(initial) {
+  function isMediaPlaying(root) {
+    return Array.from(root.querySelectorAll('video, audio')).some(m => !m.paused && !m.ended);
+  }
+
+  function isEditingInside(root) {
+    const a = document.activeElement;
+    if (!a || !root.contains(a)) return false;
+    const tag = a.tagName;
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag === 'INPUT') {
+      const type = (a.getAttribute('type') || 'text').toLowerCase();
+      return !['checkbox', 'radio', 'button', 'submit', 'file', 'range'].includes(type);
+    }
+    return false;
+  }
+
+  async function loadJob(initial, force) {
     let data;
     try { data = await api('/api/jobs/' + state.jobId); }
     catch (e) {
       if (e && e.code === 'not_found') { el('view').innerHTML = '<div class="banner bad">Production not found. <a class="link" href="#/dashboard">Back to dashboard</a></div>'; stopPolling(); return; }
       throw e;
     }
+    const view = el('view');
+    const fingerprint = JSON.stringify(data);
     state.job = data;
     if (!state.selectedStage) {
       const active = data.stages.find(s => ['awaiting_approval', 'awaiting_manual', 'failed', 'running'].includes(s.state)) || data.stages.find(s => s.state === 'pending') || data.stages[0];
       state.selectedStage = active ? active.stage_id : null;
     }
+    if (!force) {
+      // Background polling must never interrupt media playback, wipe a form the user is
+      // typing into, or rebuild an unchanged DOM (which would reload <video>/<audio>).
+      if (fingerprint === state.jobFingerprint) return;
+      if (isMediaPlaying(view) || isEditingInside(view)) return;
+    }
+    state.jobFingerprint = fingerprint;
     paintJob(data);
   }
 
   function paintJob(data) {
     const view = el('view');
+    // Snapshot media playback + unsaved review feedback so a data refresh keeps them intact.
+    const mediaState = {};
+    view.querySelectorAll('video[data-media-key], audio[data-media-key]').forEach(m => {
+      mediaState[m.dataset.mediaKey] = {
+        t: m.currentTime || 0, paused: m.paused, ended: m.ended,
+        volume: m.volume, muted: m.muted, rate: m.playbackRate || 1,
+      };
+    });
+    const feedbackBefore = el('review-feedback');
+    const feedbackValue = feedbackBefore ? feedbackBefore.value : null;
+    const feedbackFocused = feedbackBefore && document.activeElement === feedbackBefore;
+    const selStart = feedbackBefore ? feedbackBefore.selectionStart : null;
+    const selEnd = feedbackBefore ? feedbackBefore.selectionEnd : null;
     const job = data.job;
     const stages = data.stages;
     const activeStage = stages.find(s => s.stage_id === state.selectedStage) || stages[0];
@@ -451,6 +495,29 @@
         '</div>' +
       '</div>';
 
+    // Restore feedback text and media position/playback across the repaint.
+    const feedbackAfter = el('review-feedback');
+    if (feedbackAfter && feedbackValue) feedbackAfter.value = feedbackValue;
+    view.querySelectorAll('video[data-media-key], audio[data-media-key]').forEach(m => {
+      const st = mediaState[m.dataset.mediaKey];
+      if (!st) return;
+      try { m.volume = st.volume; m.muted = st.muted; m.playbackRate = st.rate; } catch (e) {}
+      const restoreTime = () => {
+        try {
+          if (st.t > 0 && isFinite(m.duration) && st.t < m.duration - 0.05) m.currentTime = st.t;
+        } catch (e) {}
+      };
+      if (m.readyState >= 1) restoreTime(); else m.addEventListener('loadedmetadata', restoreTime, { once: true });
+      if (!st.paused && !st.ended) {
+        const p = m.play();
+        if (p && p.catch) p.catch(() => {});
+      }
+    });
+    if (feedbackFocused && feedbackAfter) {
+      feedbackAfter.focus();
+      try { feedbackAfter.setSelectionRange(selStart, selEnd); } catch (e) {}
+    }
+
     document.querySelectorAll('#pipeline .stage-item').forEach(node => {
       node.addEventListener('click', () => { state.selectedStage = node.dataset.stage; paintJob(state.job); });
     });
@@ -460,8 +527,8 @@
     let preview = '';
     const fileUrl = mediaUrl('/api/artifact-versions/' + a.version_id + '/file');
     if (a.mime.startsWith('image/')) preview = '<img src="' + h(fileUrl) + '" alt="" />';
-    else if (a.mime.startsWith('video/')) preview = '<video src="' + h(fileUrl) + '" controls preload="metadata"></video>';
-    else if (a.mime.startsWith('audio/')) preview = '<audio src="' + h(fileUrl) + '" controls preload="metadata"></audio>';
+    else if (a.mime.startsWith('video/')) preview = '<video data-media-key="' + h(a.version_id) + '" src="' + h(fileUrl) + '" controls preload="metadata"></video>';
+    else if (a.mime.startsWith('audio/')) preview = '<audio data-media-key="' + h(a.version_id) + '" src="' + h(fileUrl) + '" controls preload="metadata"></audio>';
     else preview = '<div class="json-preview">' + h(a.mime.includes('json') ? JSON.stringify(a.metadata || {}, null, 1).slice(0, 400) : 'Binary artifact — open to inspect') + '</div>';
     return '<div class="artifact-card"><div class="artifact-preview">' + preview + '</div><div class="artifact-body">' +
       '<div class="artifact-name"><span>' + h(a.name) + '</span><span class="chip">v' + a.version + '</span></div>' +
@@ -500,7 +567,7 @@
     try {
       await api('/api/jobs/' + state.jobId + '/' + action, { method: 'POST', body: '{}' });
       toast('Job ' + action + ' requested', 'ok');
-      await loadJob(false);
+      await loadJob(false, true);
     } catch (e) { toastErr(e); }
   };
 
@@ -515,7 +582,7 @@
     try {
       await api('/api/jobs/' + state.jobId + '/stages/' + stage + '/' + action, { method: 'POST', body: JSON.stringify({ actor: 'local-user', feedback: feedback || undefined }) });
       toast('Done', 'ok');
-      await loadJob(false);
+      await loadJob(false, true);
     } catch (e) { toastErr(e); }
   };
 
