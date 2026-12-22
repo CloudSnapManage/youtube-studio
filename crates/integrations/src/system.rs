@@ -193,6 +193,13 @@ pub async fn read_gpu() -> Option<GpuInfo> {
     })
 }
 
+/// System resources including a best-effort (short-timeout) GPU probe for the UI.
+pub async fn read_resources_with_gpu(paths: &AppPaths) -> SystemResources {
+    let mut res = read_resources(paths);
+    res.gpu = read_gpu().await;
+    res
+}
+
 pub fn read_resources(paths: &AppPaths) -> SystemResources {
     let mut res = SystemResources::default();
     if let Ok(loadavg) = std::fs::read_to_string("/proc/loadavg") {

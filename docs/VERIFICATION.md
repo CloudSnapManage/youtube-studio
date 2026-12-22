@@ -4,15 +4,16 @@ Date: 2026-12-22. Environment: Linux (Wayland), Rust 1.100.1, ffmpeg n9.1, yt-dl
 
 ## Automated tests
 
-Command: `cargo test --workspace` — **all 24 tests pass** (0 failed).
+Command: `cargo test --workspace` — **all 32 tests pass** (0 failed). (Earlier session: 24 tests; this patch adds 4 OpenCode unit tests, 3 OpenCode HTTP budget tests, and 1 workflow model-selection test.)
 
 | Suite | Tests | Covers |
 | --- | --- | --- |
 | `studio-core` | 11 | 24-stage list, final approval always human, sensitive → strict, cron next-run (interval, hour skip, daily_at_time, weekday, invalid expr), filename sanitization/path traversal, JSON extraction |
 | `studio-db` | 3 | migrations + defaults + seeded persona, settings roundtrip, persistence across reopen (WAL) and `VACUUM INTO` backup restore |
-| `studio-integrations` unit | 1 | OpenCode error classification: 429/quota → `ai_quota_exceeded` retryable, 401 → `opencode_auth_failed` non-retryable, 5xx → `opencode_upstream_error` retryable, 404 → `opencode_request_failed` |
+| `studio-integrations` unit | 5 | OpenCode error classification (429/quota, 401/403, 5xx, 404, structured quota errors), `provider/model` validation (including nested IDs like `openrouter/vendor/model` and `cloudflare-workers-ai/@cf/...`), allowlist list parsing/normalization, distinct tool-call counting after the user message timestamp, token summarization |
 | `studio-integrations` failure injection | 3 | TTS OOM via structured result and stderr, missing interpreter guidance; Hyperframes render failure with `@hf-progress` parsing and missing project; interrupted download resume via HTTP Range with checksum verification |
-| `studio-workflow` pipeline | 6 | Full simulated pipeline → final human gate → approve → completed (receipt `unlisted`), system actor rejected; restart recovery without regenerating completed artifacts (research stable across restart, crash at script_review recovered, script checkpoint count 1, `job_recovered` audited); approval invalidation on new bound artifact version; manual edit preserved + `changed_since_prepare` + hash change; Hermes down completes workflow + `hermes_notify_failed`; sensitive escalation + review skip blocked + final approval/upload not skippable + scheduler missed-run caught up once with no backlog storm |
+| `studio-integrations` OpenCode HTTP budget | 3 | Fake OpenCode server: session created with explicit `model: {providerID, id}` and all-deny permissions; reply parsing + token metadata; tool call with tools disabled → `ai_tools_disabled` + interrupt; 2 tool calls vs budget 1 → `ai_tool_budget_exceeded` + interrupt; silent model → `ai_timeout` within ~1 s + interrupt |
+| `studio-workflow` pipeline | 7 | Live job creation rejects empty model (`opencode_model_required`) and non-allowlisted model (`opencode_model_not_allowed`) without persisting a job; simulated job snapshots the configured model; full simulated pipeline → final human gate → approve → completed (receipt `unlisted`), system actor rejected; restart recovery without regenerating completed artifacts (research stable across restart, crash at script_review recovered, script checkpoint count 1, `job_recovered` audited); approval invalidation on new bound artifact version; manual edit preserved + `changed_since_prepare` + hash change; Hermes down completes workflow + `hermes_notify_failed`; sensitive escalation + review skip blocked + final approval/upload not skippable + scheduler missed-run caught up once with no backlog storm |
 
 ## Live verification (real daemon, default port/data dir)
 
@@ -40,3 +41,20 @@ Daemon: `./target/debug/studio-daemon serve` on `127.0.0.1:47821`, data dir `~/.
 
 - Cargo unused dependency/field warnings (`thiserror` in studio-core workspace, unused `license`/`authors` metadata, a few unused imports/variables in engine/executors/integrations). No compile errors.
 - `hermes send` outbound was not exercised live against WhatsApp to avoid sending unsolicited messages; transport and target listing verified.
+
+## Patch verification — OpenCode model selection & research budgets (2026-12-22, later session)
+
+Environment: daemon `./target/debug/studio-daemon serve` on `127.0.0.1:47821`, OpenCode 2.5.1 at local service; temporary verification settings were used and then reset to empty (`opencode.model=""`, `opencode.allowed_models=""`).
+
+| Check | Result |
+| --- | --- |
+| `cargo test --workspace` | **32 passed, 0 failed** (see table above) |
+| OpenCode model payload (live) | `POST /api/session` with `model: {"providerID":"groq","id":"openai/gpt-oss-20b"}` and all-deny permissions echoed `model: {id: "openai/gpt-oss-20b", providerID: "groq", variant: "default"}`; tiny JSON prompt returned `{"ok":true,"studio":"smoke"}` in ~5 s, 0 tools |
+| Settings validation via API | Mismatched active model vs allowlist → HTTP 400; invalid allowlist entry → HTTP 400; `research.timeout_seconds=2` → HTTP 400; valid save normalized allowlist to `groq/openai/gpt-oss-20b,openrouter/vendor/model-b`; invalid requests changed no settings |
+| Live research with budgets | Job `job_679f3d73350747639f15831f8577e815` ("Why the ocean is salty", strict, live) with temporary allowlist `groq/openai/gpt-oss-20b` → snapshot pinned model; Wikipedia source fetched (S1); research completed in **21.8 s**, **0 tool calls**, 8 claims, tokens in 2902 / out 725 / reasoning 918; checkpoint log: `Research generated via OpenCode with 8 claims (model groq/openai/gpt-oss-20b · 21.8s · 0 tool call(s) · tokens: in 2902, out 725, reasoning 918)`; job stopped at `research_review`; progress went 10 → 30 → 31…40% during the call |
+| Live script with pinned model | After approving research_review, script completed in **2.1 s**, 0 tool calls, 5 scenes (all 12 s), tokens in 3647 / out 766 / reasoning 829; checkpoint log: `Script generated via OpenCode with 5 scenes (model groq/openai/gpt-oss-20b · 2.1s · 0 tool call(s) · tokens: ...)`; job stopped at `script_review`, then cancelled preserving artifacts/checkpoints |
+| Timeout budget smoke | Second job with `research.timeout_seconds=5` completed research in 1.4 s under budget (real timeout/interrupt path covered by the fake-server test); job cancelled; `opencode.model` set by this run was `groq/openai/gpt-oss-20b` (session list confirmed) |
+| Settings reset | `opencode.model=""`, `opencode.allowed_models=""`, `research.timeout_seconds=120` restored; no studio model chosen (awaiting user's choice in Settings) |
+| UI (headless Chromium + CDP) | Settings → OpenCode shows 447 models in provider groups, search `gpt-oss-20b` → 3 matches; pressing **Use** on `groq/openai/gpt-oss-20b` set allowlist + active select + ok banner; Save persisted `opencode.model=groq/openai/gpt-oss-20b`, `opencode.allowed_models=groq/openai/gpt-oss-20b`, toast "Saved 31 settings"; reset via API afterwards. New Production modal: without model → warn banner and submit blocked with toast; with model → ok banner "Live AI stages use groq/openai/gpt-oss-20b"; simulated note switches correctly. Production Workspace header shows `AI GROQ/OPENAI/GPT-OSS-20B` chip; dashboard/finished/activity/diagnostics screenshots captured and inspected |
+| Overview / resources fixes | `/api/overview` now reports active 0 / total 3 / `cancelled: 3` (matches UI); resources include GPU `NVIDIA GeForce RTX 4050 Laptop GPU` with VRAM/utilization after restart |
+| Docs | README, INSTALLATION, INTEGRATIONS, TECHNICAL_SPECIFICATION, TROUBLESHOOTING, CHANGELOG, VERIFICATION, CHECKLIST, CONTINUATION updated |

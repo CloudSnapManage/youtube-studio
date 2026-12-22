@@ -261,8 +261,17 @@ impl Engine {
     fn stage_config_snapshot(&self, job: &Job, stage: StageId, settings: &HashMap<String, String>) -> Value {
         let mut keys: Vec<&str> = vec!["engine.mode"];
         match stage {
-            StageId::Research | StageId::Script | StageId::Metadata => {
-                keys.extend(["opencode.model", "opencode.timeout_seconds"]);
+            StageId::Research => {
+                keys.extend([
+                    "opencode.model",
+                    "opencode.allow_tools",
+                    "opencode.max_tool_calls",
+                    "research.timeout_seconds",
+                    "research.max_sources",
+                ]);
+            }
+            StageId::Script | StageId::Metadata => {
+                keys.extend(["opencode.model", "opencode.allow_tools", "opencode.max_tool_calls", "opencode.timeout_seconds"]);
             }
             StageId::VoiceSample | StageId::Narration => {
                 keys.extend(["qwen.model", "qwen.device", "qwen.dtype", "qwen.timeout_seconds"]);
@@ -582,11 +591,31 @@ impl Engine {
         let jid = job.id.clone();
         let sid = stage.stage_id.clone();
         let ordinal = stage.ordinal;
-        let progress_cb = move |pct: u8, _msg: String| {
+        let cid_for_progress = checkpoint_id.clone();
+        // Remember the last progress state so live progress messages are written to the
+        // running checkpoint only when they actually change (visible in the workspace).
+        let last_progress: Arc<Mutex<(u8, String)>> = Arc::new(Mutex::new((255, String::new())));
+        let progress_cb = move |pct: u8, msg: String| {
+            let changed = {
+                let mut last = last_progress.lock().unwrap();
+                if last.0 == pct && last.1 == msg {
+                    false
+                } else {
+                    last.0 = pct;
+                    last.1 = msg.clone();
+                    true
+                }
+            };
             if let Ok(Some(mut st)) = db_for_progress.get_stage(&jid, &sid) {
                 st.progress = (pct as f64 / 100.0).clamp(0.0, 1.0);
                 st.updated_at = now_rfc3339();
                 let _ = db_for_progress.update_stage(&st);
+                if changed && !msg.is_empty() {
+                    if let Ok(Some(mut cp)) = db_for_progress.get_checkpoint(&cid_for_progress) {
+                        cp.logs = msg.clone();
+                        let _ = db_for_progress.update_checkpoint(&cp);
+                    }
+                }
                 if let Ok(Some(mut j)) = db_for_progress.get_job(&jid) {
                     if j.state() == JobState::Running {
                         let base = ordinal as f64 / ALL_STAGES.len() as f64;
@@ -922,6 +951,16 @@ impl Engine {
                 .cloned()
                 .ok_or_else(|| StudioError::validation("No voice persona exists; create one first"))?,
         };
+        // Live productions must use an explicitly chosen OpenCode model. Never fall back to
+        // OpenCode's own default model silently.
+        let selected_live_model = if mode == "live" {
+            Some(crate::executors::validate_selected_opencode_model(
+                settings.get("opencode.model").map(String::as_str),
+                &settings,
+            )?)
+        } else {
+            None
+        };
         let id = new_id("job");
         let now = now_rfc3339();
         let mut stage_config = req.stage_config.clone().unwrap_or_else(|| json!({}));
@@ -977,7 +1016,7 @@ impl Engine {
         }
         let categories = if req.categories.is_empty() { vec!["general".to_string()] } else { req.categories.clone() };
         let snapshot = json!({
-            "opencode.model": settings.get("opencode.model"),
+            "opencode.model": selected_live_model.clone().or_else(|| settings.get("opencode.model").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())),
             "qwen.model": settings.get("qwen.model"),
             "hyperframes.quality": settings.get("hyperframes.quality"),
             "hyperframes.fps": settings.get("hyperframes.fps"),

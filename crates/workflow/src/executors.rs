@@ -63,6 +63,81 @@ fn mode(job: &Job) -> &str {
     if job.engine_mode == "simulated" { "simulated" } else { "live" }
 }
 
+/// Resolve the OpenCode model for a job. New jobs pin the model in `settings_snapshot`;
+/// legacy jobs without a snapshot fall back to the current studio setting. An empty
+/// value is never a valid model — the OpenCode default is never used silently.
+pub fn effective_opencode_model(job: &Job, settings: &HashMap<String, String>) -> Option<String> {
+    job.settings_snapshot
+        .get("opencode.model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            settings
+                .get("opencode.model")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+pub fn allowed_opencode_models(settings: &HashMap<String, String>) -> Vec<String> {
+    settings
+        .get("opencode.allowed_models")
+        .map(|raw| opencode::parse_model_list(raw))
+        .unwrap_or_default()
+}
+
+/// Validate an explicitly selected model against the allowed-models allowlist (empty allowlist
+/// means any valid provider/model is accepted). An empty selection is never valid.
+pub fn validate_selected_opencode_model(selected: Option<&str>, settings: &HashMap<String, String>) -> StudioResult<String> {
+    let model = selected
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            StudioError::new("opencode_model_required", "No OpenCode studio model is configured for this production")
+                .guidance("Open Settings → OpenCode, choose an allowed studio model, then rerun this stage or create a new live production.")
+        })?;
+    opencode::validate_model_ref(&model).map_err(|e| {
+        StudioError::new("opencode_model_invalid", format!("Invalid OpenCode model '{model}': {}", e.message))
+            .guidance("Choose a valid provider/model in Settings → OpenCode.")
+    })?;
+    let allowed = allowed_opencode_models(settings);
+    if !allowed.is_empty() && !allowed.iter().any(|m| m == &model) {
+        return Err(StudioError::new(
+            "opencode_model_not_allowed",
+            format!("Model '{model}' is not in the allowed studio models list"),
+        )
+        .guidance("Open Settings → OpenCode and select an allowed model or add this model to the allowed list, then retry."));
+    }
+    Ok(model)
+}
+
+/// Validate and return the model that must be used for this job's OpenCode calls.
+pub fn validate_effective_opencode_model(job: &Job, settings: &HashMap<String, String>) -> StudioResult<String> {
+    let from_job = job
+        .settings_snapshot
+        .get("opencode.model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let selected = from_job.map(str::to_string).or_else(|| effective_opencode_model(job, settings));
+    validate_selected_opencode_model(selected.as_deref(), settings)
+}
+
+fn ai_log_suffix(model: &str, elapsed_ms: u64, tool_calls: usize, meta: &Value) -> String {
+    let mut parts = vec![
+        format!("model {model}"),
+        format!("{:.1}s", elapsed_ms as f64 / 1000.0),
+        format!("{tool_calls} tool call(s)"),
+    ];
+    if let Some(t) = opencode::summarize_tokens(meta) {
+        parts.push(format!("tokens: {t}"));
+    }
+    parts.join(" · ")
+}
+
 fn write_json(dir: &Path, filename: &str, value: &Value) -> StudioResult<PathBuf> {
     let path = dir.join(filename);
     if let Some(parent) = path.parent() {
@@ -193,72 +268,158 @@ fn strip_html(html: &str) -> String {
     collapsed.trim().chars().take(9000).collect()
 }
 
-async fn fetch_sources(job: &Job) -> Vec<Value> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(25))
-        .connect_timeout(std::time::Duration::from_secs(8))
-        .user_agent("YouTubeStudio/0.1 (local research fetcher)")
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build();
-    let mut out = Vec::new();
-    for (i, url) in job.source_urls.iter().enumerate() {
-        let id = format!("S{}", i + 1);
-        let mut entry = json!({"id": id, "url": url, "status": "unfetched", "title": "", "excerpt": ""});
-        if let Ok(client) = &client {
-            match client.get(url).send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if status.is_success() {
-                        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                        let text = resp.text().await.unwrap_or_default();
-                        if ct.contains("html") || text.trim_start().starts_with('<') {
-                            let title = text
-                                .split("<title")
-                                .nth(1)
-                                .and_then(|s| s.split('>').nth(1))
-                                .and_then(|s| s.split("</title>").next())
-                                .map(|s| s.trim().chars().take(160).collect::<String>())
-                                .unwrap_or_default();
-                            entry["title"] = json!(title);
-                            entry["excerpt"] = json!(strip_html(&text));
-                        } else {
-                            entry["excerpt"] = json!(text.chars().take(9000).collect::<String>());
-                        }
-                        entry["status"] = json!("fetched");
-                    } else {
-                        entry["status"] = json!("fetch_failed");
-                        entry["error"] = json!(format!("HTTP {status}"));
-                    }
+const SOURCE_EXCERPT_CHARS: usize = 6000;
+
+async fn fetch_one_source(client: &reqwest::Client, id: String, url: String) -> Value {
+    let mut entry = json!({"id": id, "url": url, "status": "unfetched", "title": "", "excerpt": ""});
+    match client.get(&url).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                let text = resp.text().await.unwrap_or_default();
+                if ct.contains("html") || text.trim_start().starts_with('<') {
+                    let title = text
+                        .split("<title")
+                        .nth(1)
+                        .and_then(|s| s.split('>').nth(1))
+                        .and_then(|s| s.split("</title>").next())
+                        .map(|s| s.trim().chars().take(160).collect::<String>())
+                        .unwrap_or_default();
+                    entry["title"] = json!(title);
+                    entry["excerpt"] = json!(strip_html(&text).chars().take(SOURCE_EXCERPT_CHARS).collect::<String>());
+                } else {
+                    entry["excerpt"] = json!(text.chars().take(SOURCE_EXCERPT_CHARS).collect::<String>());
                 }
-                Err(e) => {
-                    entry["status"] = json!("fetch_failed");
-                    entry["error"] = json!(e.to_string());
-                }
+                entry["status"] = json!("fetched");
+            } else {
+                entry["status"] = json!("fetch_failed");
+                entry["error"] = json!(format!("HTTP {status}"));
             }
         }
-        out.push(entry);
+        Err(e) => {
+            entry["status"] = json!("fetch_failed");
+            entry["error"] = json!(e.to_string());
+        }
     }
-    out
+    entry
 }
 
-async fn opencode_json(ctx: &ExecContext<'_>, prompt: &str, title: &str) -> StudioResult<(Value, String, Value)> {
+/// Fetch up to `max_sources` user-provided source URLs concurrently with tight timeouts.
+async fn fetch_sources(job: &Job, max_sources: usize) -> Vec<Value> {
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .user_agent("YouTubeStudio/0.1 (local research fetcher)")
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let limit = max_sources.clamp(1, 50);
+    let futs = job.source_urls.iter().take(limit).enumerate().map(|(i, url)| {
+        let client = client.clone();
+        let id = format!("S{}", i + 1);
+        let url = url.clone();
+        async move { fetch_one_source(&client, id, url).await }
+    });
+    futures_util::future::join_all(futs).await
+}
+
+struct AiReply {
+    value: Value,
+    session_id: String,
+    model: String,
+    elapsed_ms: u64,
+    tool_calls: usize,
+    meta: Value,
+}
+
+/// Call OpenCode with a strict model, explicit tool permission policy, time budget and
+/// tool-call budget. Cleans up the session on failure so no execution keeps consuming quota.
+async fn opencode_json(
+    ctx: &ExecContext<'_>,
+    prompt: &str,
+    title: &str,
+    timeout_key: &str,
+    default_timeout: u64,
+    progress_range: (u8, u8),
+) -> StudioResult<AiReply> {
+    let model = validate_effective_opencode_model(ctx.job, ctx.settings)?;
     let client = opencode::OpenCodeClient::discover().await?;
     let dir = ctx.paths.job_project_dir(&ctx.job.id).join("opencode");
     std::fs::create_dir_all(&dir)?;
-    let model = ctx.settings.get("opencode.model").map(|s| s.as_str()).filter(|s| !s.trim().is_empty());
-    let session_id = client.create_session(title, &dir.to_string_lossy(), model).await?;
-    let timeout: u64 = setting(ctx.settings, "opencode.timeout_seconds", "240").parse().unwrap_or(240);
-    let result = client.prompt_and_wait(&session_id, prompt, timeout).await;
+    let allow_tools = setting(ctx.settings, "opencode.allow_tools", "false") == "true";
+    let max_tool_calls: usize = setting(ctx.settings, "opencode.max_tool_calls", "4").parse().unwrap_or(4);
+    let timeout_default = default_timeout.to_string();
+    let timeout: u64 = setting(ctx.settings, timeout_key, &timeout_default)
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .unwrap_or(default_timeout);
+    let session_id = client
+        .create_session(title, &dir.to_string_lossy(), &model, allow_tools)
+        .await?;
+    let budget = opencode::PromptBudget {
+        timeout_secs: timeout,
+        allow_tools,
+        max_tool_calls,
+    };
+    let (lo, hi) = progress_range;
+    let model_label = model.clone();
+    let progress_cb = move |p: opencode::PromptProgress| {
+        let frac = if timeout > 0 {
+            (p.elapsed_secs as f64 / timeout as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let pct = ((lo as f64 + (hi.saturating_sub(lo)) as f64 * frac).round() as u8).min(hi);
+        ctx.progress(
+            pct,
+            format!("OpenCode working with {model_label} — {}s elapsed, {} tool call(s)", p.elapsed_secs, p.tool_calls),
+        );
+    };
+    let result = client
+        .prompt_and_wait(&session_id, prompt, budget, Some(&progress_cb))
+        .await;
     match result {
-        Ok((reply, meta)) => {
-            let parsed = opencode::parse_json_reply(&reply).map_err(|e| {
-                StudioError::new(e.code, format!("{} Reply started with: {}", e.message, reply.chars().take(200).collect::<String>()))
-                    .retryable(true)
-                    .guidance("Retry the stage; the prompt requires strict JSON.")
-            })?;
-            Ok((parsed, session_id, meta))
+        Ok(reply) => match opencode::parse_json_reply(&reply.text) {
+            Ok(value) => Ok(AiReply {
+                value,
+                session_id,
+                model,
+                elapsed_ms: reply.elapsed_ms,
+                tool_calls: reply.tool_calls,
+                meta: reply.meta,
+            }),
+            Err(e) => {
+                client.delete_session(&session_id).await;
+                Err(StudioError::new(
+                    e.code,
+                    format!(
+                        "{} (model {model}, {:.1}s) Reply started with: {}",
+                        e.message,
+                        reply.elapsed_ms as f64 / 1000.0,
+                        reply.text.chars().take(200).collect::<String>()
+                    ),
+                )
+                .retryable(true)
+                .guidance("Retry the stage or choose a model that follows strict JSON in Settings."))
+            }
+        },
+        Err(mut e) => {
+            // Ensure the session is interrupted and removed so a timed-out or over-budget
+            // model execution cannot continue making tool calls or consuming quota.
+            client.interrupt(&session_id).await;
+            client.delete_session(&session_id).await;
+            if e.code == "ai_timeout" {
+                e.guidance = Some(format!(
+                    "Retry the stage, choose a faster model in Settings, or raise `{timeout_key}`."
+                ));
+            }
+            Err(e)
         }
-        Err(e) => Err(e),
     }
 }
 
@@ -288,8 +449,9 @@ async fn job_creation(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
 
 async fn research(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
     let feedback = ctx.feedback.clone().unwrap_or_default();
+    let max_sources: usize = setting(ctx.settings, "research.max_sources", "5").parse().unwrap_or(5);
     if mode(ctx.job) == "simulated" {
-        let sources = fetch_sources(ctx.job).await;
+        let sources = fetch_sources(ctx.job, max_sources).await;
         let key_points = vec![
             format!("Simulated research outline for: {}", ctx.job.topic),
             "This artifact was produced in Simulated mode and contains no AI-generated factual claims.".to_string(),
@@ -318,7 +480,7 @@ async fn research(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
         });
     }
     ctx.progress(10, "Fetching provided source URLs".into());
-    let sources = fetch_sources(ctx.job).await;
+    let sources = fetch_sources(ctx.job, max_sources).await;
     let source_ids: Vec<String> = sources.iter().filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(str::to_string)).collect();
     let source_text = serde_json::to_string(&sources)?;
     let prompt = format!(
@@ -332,6 +494,7 @@ USER-PROVIDED SOURCES (already fetched by the studio, JSON):
 {sources}
 
 RULES:
+- Answer directly from the provided sources and your existing knowledge. Do NOT browse the web, fetch URLs, run commands, or call tools — all browsing is disabled and wastes quota.
 - Prefer primary sources. Every confirmed claim must cite at least one source ID from the provided list (S1, S2, ...).
 - Never invent URLs or source IDs. If a claim cannot be traced to a provided source, set "status" to "unverified" and "source_refs" to [].
 - Use "contradiction" when provided sources disagree.
@@ -354,7 +517,18 @@ Return JSON with this exact shape:
         feedback = if feedback.trim().is_empty() { "none" } else { &feedback },
     );
     ctx.progress(30, "Asking OpenCode to analyze research".into());
-    let (mut v, session_id, _meta) = opencode_json(ctx, &prompt, &format!("Research: {}", ctx.job.topic)).await?;
+    let reply = opencode_json(
+        ctx,
+        &prompt,
+        &format!("Research: {}", ctx.job.topic),
+        "research.timeout_seconds",
+        120,
+        (30, 85),
+    )
+    .await?;
+    let session_id = reply.session_id.clone();
+    let research_log = ai_log_suffix(&reply.model, reply.elapsed_ms, reply.tool_calls, &reply.meta);
+    let mut v = reply.value;
     // Normalize and enforce traceability: confirmed claims without valid source refs are downgraded.
     let mut claims = Vec::new();
     if let Some(arr) = v.get("claims").and_then(|c| c.as_array()) {
@@ -404,7 +578,7 @@ Return JSON with this exact shape:
     Ok(StageExecution {
         artifacts: vec![artifact("research", "research.json", path, "application/json", json!({"summary": summary, "sensitive": sensitive}))],
         ai_session_ref: Some(session_id),
-        logs: format!("Research generated via OpenCode with {} claims", claims_len(&v)),
+        logs: format!("Research generated via OpenCode with {} claims ({})", claims_len(&v), research_log),
     })
 }
 
@@ -511,7 +685,18 @@ RULES:
             source_ids = source_ids,
         );
         ctx.progress(25, "Asking OpenCode to write the script".into());
-        let (v, sid, _) = opencode_json(ctx, &prompt, &format!("Script: {}", ctx.job.topic)).await?;
+        let reply = opencode_json(
+            ctx,
+            &prompt,
+            &format!("Script: {}", ctx.job.topic),
+            "opencode.timeout_seconds",
+            240,
+            (25, 85),
+        )
+        .await?;
+        let sid = reply.session_id.clone();
+        let script_log = ai_log_suffix(&reply.model, reply.elapsed_ms, reply.tool_calls, &reply.meta);
+        let v = reply.value;
         // Normalize through ScriptScene validation.
         let mut scenes: Vec<Value> = Vec::new();
         if let Some(arr) = v.get("scenes").and_then(|s| s.as_array()) {
@@ -559,7 +744,7 @@ RULES:
             "engine_mode": "live",
             "generated_at": now_rfc3339(),
         });
-        (value, Some(sid), format!("Script generated via OpenCode with {} scenes", scenes.len()))
+        (value, Some(sid), format!("Script generated via OpenCode with {} scenes ({script_log})", scenes.len()))
     };
     // Validate normalized structure before saving.
     let _ = parse_script_scenes(&value)?;
@@ -1028,13 +1213,24 @@ RULES:
             script = script_text,
         );
         ctx.progress(25, "Asking OpenCode for publishing metadata".into());
-        let (v, sid, _) = opencode_json(ctx, &prompt, &format!("Metadata: {}", ctx.job.topic)).await?;
+        let reply = opencode_json(
+            ctx,
+            &prompt,
+            &format!("Metadata: {}", ctx.job.topic),
+            "opencode.timeout_seconds",
+            240,
+            (25, 85),
+        )
+        .await?;
+        let sid = reply.session_id.clone();
+        let meta_log = ai_log_suffix(&reply.model, reply.elapsed_ms, reply.tool_calls, &reply.meta);
+        let v = reply.value;
         let title = v.get("title").and_then(|t| t.as_str()).unwrap_or(&ctx.job.topic).chars().take(95).collect::<String>();
         let description = v.get("description").and_then(|t| t.as_str()).unwrap_or("").to_string();
         let tags: Vec<String> = v.get("tags").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).take(15).collect()).unwrap_or_default();
         let chapters = v.get("chapters").cloned().unwrap_or(json!([]));
         let value = json!({"title": title, "description": description, "tags": tags, "chapters": chapters, "category_id": category_id, "visibility": visibility, "simulated": false});
-        (value, Some(sid), "Publishing metadata generated via OpenCode".to_string())
+        (value, Some(sid), format!("Publishing metadata generated via OpenCode ({meta_log})"))
     };
     let title = value.get("title").and_then(|t| t.as_str()).unwrap_or(&ctx.job.topic).to_string();
     let path = write_json(&ctx.temp_dir, "metadata.json", &value)?;

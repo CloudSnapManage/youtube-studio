@@ -12,7 +12,12 @@
 
 - **`opencode_unavailable`** — no local OpenCode service found. Start OpenCode so `~/.config/opencode/service.json` exists and its URL responds.
 - **`opencode_auth_failed`** — the service password in `~/.config/opencode/service.json` is stale; restart OpenCode.
+- **`opencode_model_required`** — no studio model is selected. Open **Settings → OpenCode**, press **Use** on a trusted model (or search and tick models to build the allowlist, then pick one), and save. Live productions are blocked until a model is chosen; OpenCode's default is never used silently.
+- **`opencode_model_not_allowed`** — the job's pinned model is not in the current `opencode.allowed_models` allowlist. Tick that model in Settings, choose a different allowed model for a new job, or clear the allowlist. Existing jobs keep the model pinned in their settings snapshot.
 - **`ai_quota_exceeded`** — your OpenCode provider quota/rate limit was hit. Wait or switch `opencode.model` in Settings to a model with available quota. The stage is retryable.
+- **`ai_timeout`** — the prompt exceeded its budget (`research.timeout_seconds` default 120 for research, `opencode.timeout_seconds` default 240 for script/metadata). The OpenCode session was interrupted and deleted. Retry, choose a faster model, or raise the timeout.
+- **`ai_tools_disabled` / `ai_tool_budget_exceeded`** — the model attempted a tool call while `opencode.allow_tools=false` (default), or exceeded `opencode.max_tool_calls` when tools are enabled. Keep tools off and choose a model that follows the JSON-only prompt, or raise the tool budget deliberately. The session is interrupted.
+- **A model call seems stuck / usage burning** — check the running checkpoint log in the Production Workspace: it shows the pinned model, elapsed seconds and tool-call count, and writes updates live. Sessions are aborted and deleted on timeout/tool-budget violations. Research now uses only the fetched source excerpts (capped by `research.max_sources`) and is told not to browse or call tools.
 - **`opencode_upstream_error`** — transient provider/OpenCode error; retry the stage.
 - **AI output not valid JSON** — the stage fails with a parse error and logs the reply; retry or adjust the OpenCode model. The prompts require strict JSON; no partial JSON is accepted.
 - **Research shows claims as `unverified`** — no source URLs were supplied on job creation. Add sources and rerun research to get traceable claims; the studio does not fabricate citations.

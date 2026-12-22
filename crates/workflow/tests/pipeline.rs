@@ -393,3 +393,54 @@ async fn sensitive_topics_escalate_to_strict_and_scheduler_recovers_missed_run_o
     assert!(activity.iter().any(|a| a.event == "schedule_missed_run_recovered"));
     engine.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_jobs_require_explicit_allowed_opencode_model() {
+    use std::collections::HashMap;
+    use studio_workflow::executors::validate_selected_opencode_model;
+
+    let paths = temp_paths("model-selection");
+    let (db, engine) = open_engine(&paths);
+
+    // Helper validation is shared by job creation and every OpenCode stage.
+    let mut settings: HashMap<String, String> = db.all_settings().unwrap();
+    settings.insert("opencode.allowed_models".into(), "anthropic/claude-a, openrouter/vendor/model-b".into());
+    assert_eq!(validate_selected_opencode_model(Some("anthropic/claude-a"), &settings).unwrap(), "anthropic/claude-a");
+    assert_eq!(
+        validate_selected_opencode_model(Some("openrouter/vendor/model-b"), &settings).unwrap(),
+        "openrouter/vendor/model-b"
+    );
+    assert_eq!(validate_selected_opencode_model(None, &settings).unwrap_err().code, "opencode_model_required");
+    assert_eq!(validate_selected_opencode_model(Some("  "), &settings).unwrap_err().code, "opencode_model_required");
+    assert_eq!(validate_selected_opencode_model(Some("bad-model"), &settings).unwrap_err().code, "opencode_model_invalid");
+    assert_eq!(
+        validate_selected_opencode_model(Some("AgentRouter-openai-gateway/deepseek-v4.1-flash"), &settings)
+            .unwrap_err()
+            .code,
+        "opencode_model_not_allowed"
+    );
+    // An empty allowlist permits any valid model but still requires an explicit selection.
+    let mut open_settings = settings.clone();
+    open_settings.insert("opencode.allowed_models".into(), "".into());
+    assert_eq!(validate_selected_opencode_model(Some("anything/valid"), &open_settings).unwrap(), "anything/valid");
+    assert_eq!(validate_selected_opencode_model(Some(""), &open_settings).unwrap_err().code, "opencode_model_required");
+
+    db.set_setting("opencode.allowed_models", "anthropic/claude-a, openrouter/vendor/model-b").unwrap();
+    db.set_setting("opencode.model", "").unwrap();
+    let mut live = simulated_request("Live model selection test", "balanced");
+    live.engine_mode = Some("live".into());
+    let err = engine.create_job(live.clone()).unwrap_err();
+    assert_eq!(err.code, "opencode_model_required");
+    assert!(err.guidance.unwrap_or_default().contains("Settings"));
+
+    db.set_setting("opencode.model", "AgentRouter-openai-gateway/deepseek-v4.1-flash").unwrap();
+    let err = engine.create_job(live.clone()).unwrap_err();
+    assert_eq!(err.code, "opencode_model_not_allowed");
+    assert!(db.list_jobs(false).unwrap().is_empty(), "rejected jobs must not be persisted");
+
+    // A simulated job pins the configured model in its snapshot without spawning OpenCode work.
+    db.set_setting("opencode.model", "anthropic/claude-a").unwrap();
+    let sim = engine.create_job(simulated_request("Model snapshot check", "autonomous")).unwrap();
+    assert_eq!(sim.settings_snapshot["opencode.model"], "anthropic/claude-a");
+    engine.shutdown();
+}

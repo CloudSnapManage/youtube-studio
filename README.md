@@ -51,8 +51,13 @@ Settings are edited in **Settings** in the UI (or `PUT /api/settings`). Key grou
 | --- | --- | --- |
 | `engine.mode` | `live` | Default execution mode for new jobs (`live` or `simulated`). Jobs can override. |
 | `approval.default_profile` | `balanced` | Default approval profile. |
-| `opencode.model` | *(empty = OpenCode default)* | OpenCode model override. |
-| `opencode.timeout_seconds` | `240` | Per-call AI timeout. |
+| `opencode.model` | *(empty — live jobs blocked)* | Explicit studio model (`provider/model`). Required for live jobs; the OpenCode default is never used silently. Choose it in Settings → OpenCode. |
+| `opencode.allowed_models` | *(empty = all valid models selectable)* | Comma-separated allowlist of models permitted for studio productions. The Settings picker only offers allowlisted models and saving a selected model outside the list is rejected. |
+| `opencode.allow_tools` | `false` | When off, OpenCode sessions deny all tools (no web fetch, file reads or shell) and any tool call aborts the stage. |
+| `opencode.max_tool_calls` | `4` | Maximum tool calls per AI stage when tools are enabled. |
+| `opencode.timeout_seconds` | `240` | Timeout for script/metadata prompts. |
+| `research.timeout_seconds` | `120` | Hard time budget for the research prompt (5–3600); on expiry the OpenCode session is interrupted and deleted. |
+| `research.max_sources` | `5` | Maximum user-provided source URLs fetched for research (1–50, concurrent, 15 s cap each). |
 | `qwen.python` | `/home/shrijan/qwen3-tts-env/bin/python` | Qwen3-TTS environment interpreter. |
 | `qwen.model` | `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` | Cached Qwen3-TTS model. |
 | `qwen.device` / `qwen.dtype` | `cuda:0` / `bfloat16` | Inference device/dtype. |

@@ -169,6 +169,8 @@
 
   async function render() {
     const view = el('view');
+    const seq = state.renderSeq = (state.renderSeq || 0) + 1;
+    const isCurrent = () => seq === state.renderSeq;
     try {
       if (state.view === 'dashboard') await renderDashboard(view);
       else if (state.view === 'job') await renderJob(view);
@@ -178,6 +180,8 @@
       else if (state.view === 'scheduler') await renderScheduler(view);
       else if (state.view === 'settings') await renderSettings(view);
       else if (state.view === 'diagnostics') await renderDiagnostics(view);
+      // A slower earlier view must never leave its content in place after navigation.
+      if (!isCurrent()) { render(); return; }
     } catch (e) {
       if (e && e.code === 'unauthorized') {
         view.innerHTML = '<div class="banner bad"><strong>Not authenticated.</strong> Open the studio using the tokenized URL from the desktop app or <span class="mono">studio-daemon open</span>.</div>';
@@ -218,7 +222,7 @@
     const doneJobs = jobs.filter(j => ['completed', 'cancelled'].includes(j.status));
     const jobCard = (j) => '<a class="job-card" href="#/job/' + h(j.id) + '">' +
       '<div class="job-card-top"><div><div class="job-title">' + h(j.title) + '</div>' +
-      '<div class="job-meta"><span>' + h(j.short_id) + '</span><span>' + h(j.approval_profile) + '</span><span>' + h(j.engine_mode) + '</span><span>' + h(j.resolution) + '</span>' + (j.sensitive ? '<span>sensitive → strict</span>' : '') + '</div></div>' +
+      '<div class="job-meta"><span>' + h(j.short_id) + '</span><span>' + h(j.approval_profile) + '</span><span>' + h(j.engine_mode) + '</span>' + (j.engine_mode === 'live' ? '<span title="OpenCode model pinned at job creation">' + h(j.model ? 'AI ' + j.model : 'AI model unset') + '</span>' : '') + '<span>' + h(j.resolution) + '</span>' + (j.sensitive ? '<span>sensitive → strict</span>' : '') + '</div></div>' +
       chip(j.status) + '</div>' +
       '<div class="progress"><span style="width:' + Math.round((j.progress || 0) * 100) + '%"></span></div>' +
       '<div class="job-card-foot"><span>' + h(j.stages_done) + '/' + h(j.stages_total) + ' stages · ' + h(statusLabel(j.waiting_stage || j.current_stage || 'done')) + '</span><span>' + h(fmtTime(j.updated_at)) + '</span></div></a>';
@@ -257,6 +261,13 @@
     } catch (e) { toastErr(e); return; }
     const defaultProfile = settings['approval.default_profile'] || 'balanced';
     const defaultMode = settings['engine.mode'] || 'live';
+    const studioModel = (settings['opencode.model'] || '').trim();
+    const allowedModels = parseModelList(settings['opencode.allowed_models'] || '');
+    const modelAllowed = !!studioModel && (allowedModels.length === 0 || allowedModels.includes(studioModel));
+    const modelNoteHtml = (mode) => {
+      if (modelAllowed) return 'Live AI stages use <span class="mono">' + h(studioModel) + '</span>' + (mode === 'simulated' ? ' (not called in simulated mode).' : '.') + ' <a class="link" href="#/settings" onclick="closeModal()">Change in Settings →</a>';
+      return '<strong>No allowed OpenCode model is selected.</strong> Live productions cannot start until you choose one in <a class="link" href="#/settings" onclick="closeModal()">Settings → OpenCode</a>.' + (studioModel ? ' Current model <span class="mono">' + h(studioModel) + '</span> is not in the allowlist.' : '');
+    };
     const personaOptions = personas.map(p => '<option value="' + h(p.id) + '"' + (p.is_default ? ' selected' : '') + '>' + h(p.name) + ' · ' + h(p.language) + (p.is_default ? ' (default)' : '') + '</option>').join('');
     openModal(
       '<h3>New Production</h3><div class="sub">Creates a job and starts the deterministic 24-stage pipeline. Final publishing always requires your explicit approval.</div>' +
@@ -267,6 +278,7 @@
           ['balanced', 'strict', 'autonomous'].map(p => '<option value="' + p + '"' + (p === defaultProfile ? ' selected' : '') + '>' + p + (p === 'balanced' ? ' — key reviews human' : p === 'strict' ? ' — every review human' : ' — routine reviews auto') + '</option>').join('') + '</select><div class="hint">Sensitive topics are automatically escalated to Strict.</div></div>' +
         '<div class="field"><label>Engine mode</label><select class="input" id="nj-mode">' +
           '<option value="live"' + (defaultMode === 'live' ? ' selected' : '') + '>live — OpenCode, Qwen3-TTS, Hyperframes</option><option value="simulated"' + (defaultMode === 'simulated' ? ' selected' : '') + '>simulated — deterministic local test pipeline</option></select><div class="hint">Simulated never contacts AI/YouTube; it exercises checkpoints, reviews and recovery.</div></div>' +
+        '<div class="field span-2"><label>OpenCode studio model</label><div class="banner ' + (modelAllowed ? 'ok' : 'warn') + '" id="nj-model-note" style="padding:9px 12px">' + modelNoteHtml(defaultMode) + '</div></div>' +
         '<div class="field"><label>Voice persona</label><select class="input" id="nj-persona">' + (personaOptions || '<option value="">(no personas)</option>') + '</select></div>' +
         '<div class="field"><label>Resolution</label><select class="input" id="nj-res"><option value="landscape">landscape — 1920×1080</option><option value="portrait">portrait — 1080×1920</option><option value="square">square — 1080×1080</option></select></div>' +
         '<div class="field"><label>Categories</label><input class="input" id="nj-cats" placeholder="science, technology" /></div>' +
@@ -276,6 +288,11 @@
       '</div>' +
       '<div class="modal-foot"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn primary" id="nj-submit">Create &amp; Start</button></div>'
     );
+    el('nj-mode').addEventListener('change', () => {
+      const note = el('nj-model-note');
+      note.className = 'banner ' + (modelAllowed ? 'ok' : 'warn');
+      note.innerHTML = modelNoteHtml(el('nj-mode').value);
+    });
     el('nj-submit').addEventListener('click', async () => {
       const lines = (id) => el(id).value.split('\n').map(s => s.trim()).filter(Boolean);
       const payload = {
@@ -291,6 +308,7 @@
         sensitive: el('nj-sensitive').checked,
       };
       if (!payload.topic) { toast('Topic is required', 'error'); return; }
+      if (payload.engine_mode === 'live' && !modelAllowed) { toast('Choose an allowed OpenCode studio model in Settings before starting a live production', 'error'); return; }
       const btn = el('nj-submit');
       btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Creating…';
       try {
@@ -373,6 +391,8 @@
     const selEnd = feedbackBefore ? feedbackBefore.selectionEnd : null;
     const job = data.job;
     const stages = data.stages;
+    const snap = job.settings_snapshot || {};
+    const jobModel = typeof snap['opencode.model'] === 'string' ? snap['opencode.model'].trim() : '';
     const activeStage = stages.find(s => s.stage_id === state.selectedStage) || stages[0];
     const canPause = job.status === 'running';
     const canResume = job.status === 'paused';
@@ -435,8 +455,8 @@
           (s.state !== 'pending' ? '<button class="btn small" onclick="stageAct(\'' + h(s.stage_id) + '\',\'rerun\')">↻ Rerun from here</button>' : '') + '</div>';
       }
       const stageCheckpoints = data.checkpoints.filter(c => c.stage_id === s.stage_id);
-      const cp = stageCheckpoints[0];
-      const boundItems = cp && cp.approval_info && cp.approval_info.bound_items ? cp.approval_info.bound_items : null;
+      const cp = stageCheckpoints.length ? stageCheckpoints[stageCheckpoints.length - 1] : null;
+      const boundItems = stageCheckpoints.map(c => c && c.approval_info && c.approval_info.bound_items).filter(Boolean).slice(-1)[0] || null;
       const stageArtifacts = data.artifacts.filter(a => a.source_stage_id === s.stage_id);
       detailHtml =
         '<div class="card"><div class="card-title"><span>Stage ' + String(s.ordinal + 1).padStart(2, '0') + ' · ' + h(s.label) + '</span>' + chip(s.state, statusLabel(s.state)) + '</div>' +
@@ -451,12 +471,13 @@
             '<dt>Started / finished</dt><dd>' + h(fmtTime(s.started_at)) + ' → ' + h(fmtTime(s.completed_at)) + '</dd>' +
             '<dt>Last duration</dt><dd>' + h(cp ? fmtDur(cp.duration_ms) : '—') + '</dd>' +
             (cp && cp.ai_session_ref ? '<dt>AI session ref</dt><dd class="mono">' + h(cp.ai_session_ref) + '</dd>' : '') +
+            (['research', 'script', 'metadata'].includes(s.stage_id) && s.kind === 'automatic' ? '<dt>OpenCode model</dt><dd class="mono">' + h(jobModel || (job.engine_mode === 'live' ? 'not pinned (legacy job; uses current setting)' : '— (simulated)')) + '</dd>' : '') +
             (s.feedback ? '<dt>Review feedback</dt><dd>' + h(s.feedback) + '</dd>' : '') +
           '</dl>' +
           (cp && cp.logs ? '<div class="card-title" style="margin-top:16px">Latest checkpoint log</div><div class="code-block">' + h(cp.logs) + '</div>' : '') +
           (stageArtifacts.length ? '<div class="card-title" style="margin-top:16px">Artifacts produced here</div>' + stageArtifacts.map(a => '<div class="row" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line-soft)"><span>' + h(a.kind) + '/' + h(a.name) + ' <span class="muted">v' + a.version + '</span></span><span><button class="btn tiny-btn" onclick="viewArtifact(\'' + h(a.version_id) + '\')">View</button> <a class="btn tiny-btn" href="' + h(mediaUrl('/api/artifact-versions/' + a.version_id + '/file')) + '" target="_blank">Download</a></span></div>').join('') : '') +
         '</div>' +
-        (stageCheckpoints.length > 1 ? '<div class="card"><div class="card-title">Checkpoint history</div>' + stageCheckpoints.map(c => '<div class="activity-row"><span class="activity-dot ' + (c.status === 'completed' ? 'info' : c.status === 'failed' ? 'error' : 'warn') + '"></span><div class="activity-main"><div class="activity-msg">Attempt ' + c.attempt + ' · ' + h(c.status) + (c.error_code ? ' · [' + h(c.error_code) + '] ' + h((c.error_message || '').slice(0, 140)) : '') + '</div><div class="activity-meta"><span>' + h(fmtTime(c.started_at)) + '</span><span>' + h(fmtDur(c.duration_ms)) + '</span><span class="mono">in ' + h((c.input_hash || '').slice(0, 10)) + ' → out ' + h((c.output_hash || '').slice(0, 10)) + '</span></div></div></div>').join('') + '</div>' : '');
+        (stageCheckpoints.length > 1 ? '<div class="card"><div class="card-title">Checkpoint history</div>' + stageCheckpoints.slice().reverse().map(c => '<div class="activity-row"><span class="activity-dot ' + (c.status === 'completed' ? 'info' : c.status === 'failed' ? 'error' : 'warn') + '"></span><div class="activity-main"><div class="activity-msg">Attempt ' + c.attempt + ' · ' + h(c.status) + (c.error_code ? ' · [' + h(c.error_code) + '] ' + h((c.error_message || '').slice(0, 140)) : '') + '</div><div class="activity-meta"><span>' + h(fmtTime(c.started_at)) + '</span><span>' + h(fmtDur(c.duration_ms)) + '</span><span class="mono">in ' + h((c.input_hash || '').slice(0, 10)) + ' → out ' + h((c.output_hash || '').slice(0, 10)) + '</span></div></div></div>').join('') + '</div>' : '');
     }
 
     const artifactsHtml = data.artifacts.length ? '<div class="grid cols-2">' + data.artifacts.map(a => artifactCard(a)).join('') + '</div>' :
@@ -471,7 +492,9 @@
       '<div class="job-header"><div class="row spread" style="align-items:flex-start"><div style="min-width:0"><h2>' + h(job.display_title || job.title || job.topic) + '</h2>' +
         '<div class="muted" style="font-size:12.5px">' + h(job.topic) + '</div>' +
         '<div class="chips">' + chip(job.status) + '<span class="chip accent">' + h(job.approval_profile) + '</span>' + (job.sensitive ? '<span class="chip warn">sensitive → strict</span>' : '') +
-          '<span class="chip">' + h(job.engine_mode) + '</span><span class="chip">' + h(job.resolution) + '</span><span class="chip">' + h(job.voice_persona_name) + ' · ' + h(job.voice_language) + '</span><span class="chip">' + h(data.short_id) + '</span>' +
+          '<span class="chip">' + h(job.engine_mode) + '</span>' +
+          (jobModel ? '<span class="chip" title="OpenCode model pinned at job creation">AI ' + h(jobModel) + '</span>' : (job.engine_mode === 'live' ? '<span class="chip warn" title="No OpenCode model pinned; configure one in Settings">AI model unset</span>' : '')) +
+          '<span class="chip">' + h(job.resolution) + '</span><span class="chip">' + h(job.voice_persona_name) + ' · ' + h(job.voice_language) + '</span><span class="chip">' + h(data.short_id) + '</span>' +
           (job.youtube_video_id ? '<span class="chip accent">YouTube ' + h(job.youtube_video_id) + '</span>' : '') + '</div></div>' +
         '<div style="text-align:right"><div class="stat-label">Pipeline progress</div><div class="stat-value" style="font-size:28px">' + Math.round((job.progress || 0) * 100) + '%</div></div></div>' +
         '<div class="progress"><span style="width:' + Math.round((job.progress || 0) * 100) + '%"></span></div>' +
@@ -799,10 +822,6 @@
       ['approval.manual_edit_enabled', 'Enable manual edit step', 'select', ['true', 'false'], 'When enabled (and not Autonomous), the job pauses at manual_edit so you can edit the Hyperframes project.'],
       ['sensitive.keywords', 'Sensitive topic keywords', 'text', null, 'Comma-separated. Topics/descriptions matching these are escalated to Strict approvals.'],
     ]],
-    ['OpenCode (AI research, script, metadata)', [
-      ['opencode.model', 'Model (provider/model)', 'text', null, 'Leave empty for the OpenCode default. Use the datalist suggestions.'],
-      ['opencode.timeout_seconds', 'Prompt timeout (seconds)', 'number', null, ''],
-    ]],
     ['Qwen3-TTS (local voice synthesis)', [
       ['qwen.python', 'Python executable', 'text', null, 'uv-managed environment containing qwen-tts and the cached VoiceDesign model.'],
       ['qwen.model', 'Model', 'text', null, 'Only the locally cached VoiceDesign model is supported.'],
@@ -834,36 +853,205 @@
     ]],
   ];
 
+  const OPENCODE_FIELDS = [
+    ['opencode.allow_tools', 'Allow OpenCode tools (web/files/shell)', 'select', ['false', 'true'], 'Off by default. With tools off the model cannot browse, fetch pages, read files or run commands, and any tool call aborts the stage. Leave off for research, script and metadata.'],
+    ['opencode.max_tool_calls', 'Max tool calls per AI stage', 'number', null, 'Only applies when tools are enabled. Default 4.'],
+    ['opencode.timeout_seconds', 'Prompt timeout for script/metadata (seconds)', 'number', null, 'Default 240.'],
+    ['research.timeout_seconds', 'Research timeout (seconds)', 'number', null, 'Hard limit for the research prompt. On timeout the OpenCode session is interrupted and deleted. Default 120, allowed 5–3600.'],
+    ['research.max_sources', 'Max user-provided sources fetched', 'number', null, 'Only the first N source URLs from the job are fetched, concurrently with a 15 s cap each. Default 5, allowed 1–50.'],
+  ];
+
+  function parseModelList(raw) {
+    const out = [];
+    const seen = new Set();
+    String(raw || '').split(/[,\n;]/).forEach(part => {
+      const m = part.trim();
+      if (m && !seen.has(m)) { seen.add(m); out.push(m); }
+    });
+    return out;
+  }
+
+  function renderSettingsField(s, key, label, type, options, hint) {
+    const val = s[key] != null ? String(s[key]) : '';
+    let input;
+    if (type === 'select') input = '<select class="input" data-setting="' + key + '">' + options.map(o => '<option value="' + h(o) + '"' + (o === val ? ' selected' : '') + '>' + h(o) + '</option>').join('') + '</select>';
+    else if (key === 'hermes.target') input = '<input class="input" data-setting="' + key + '" list="hermes-targets" value="' + h(val) + '" placeholder="whatsapp:…" /><datalist id="hermes-targets">' + (renderSettingsField._targets || []).map(t => '<option value="' + h(t) + '"></option>').join('') + '</datalist>';
+    else input = '<input class="input" data-setting="' + key + '" type="' + (type === 'number' ? 'number' : 'text') + '" value="' + h(val) + '" />';
+    return '<div class="field' + (key === 'sensitive.keywords' ? ' span-2' : '') + '"><label>' + h(label) + ' <span class="muted mono" style="font-weight:400">' + h(key) + '</span></label>' + input + (hint ? '<div class="hint">' + h(hint) + '</div>' : '') + '</div>';
+  }
+
+  function opencodeCardHtml(s) {
+    const fields = OPENCODE_FIELDS.map(([key, label, type, options, hint]) => renderSettingsField(s, key, label, type, options, hint)).join('');
+    return '<div class="card" style="margin-bottom:16px"><div class="card-title"><span>OpenCode (AI research, script, metadata)</span><span class="chip" id="oc-active-chip">model required</span></div>' +
+      '<div id="oc-model-box">' +
+        '<div id="oc-model-status"></div>' +
+        '<div class="field" style="margin-top:12px"><label>Active studio model <span class="muted mono" style="font-weight:400">opencode.model</span></label>' +
+          '<select class="input" id="oc-active-select" data-setting="opencode.model"></select>' +
+          '<div class="hint">Pinned into the settings snapshot of every new live production and logged on every AI stage. The OpenCode default model is never used silently.</div></div>' +
+        '<div class="model-manager">' +
+          '<div class="row spread" style="align-items:flex-start;gap:10px"><div><strong>Allowed studio models</strong> <span class="muted tiny" id="oc-allowed-count"></span></div>' +
+            '<button type="button" class="btn tiny-btn" id="oc-clear-allowlist">Clear allowlist</button></div>' +
+          '<div class="hint" style="margin:6px 0 8px" id="oc-allowlist-note"></div>' +
+          '<input class="input" id="oc-model-search" placeholder="Search models by provider or name…" autocomplete="off" />' +
+          '<div class="model-list" id="oc-model-list"></div>' +
+        '</div>' +
+      '</div>' +
+      '<input type="hidden" data-setting="opencode.allowed_models" id="oc-allowed-hidden" value="' + h(parseModelList(s['opencode.allowed_models'] || '').join(', ')) + '" />' +
+      '<div class="form-grid" style="margin-top:14px">' + fields + '</div></div>';
+  }
+
+  function mountOpenCodeCard(s, models) {
+    const activeInit = (s['opencode.model'] || '').trim();
+    const allowedInit = parseModelList(s['opencode.allowed_models'] || '');
+    const allModels = models.slice();
+    allowedInit.forEach(m => { if (!allModels.includes(m)) allModels.push(m); });
+    if (activeInit && !allModels.includes(activeInit)) allModels.unshift(activeInit);
+    let activeModel = activeInit;
+    const allowed = new Set(allowedInit);
+    let search = '';
+    const box = el('oc-model-box');
+    if (!box) return;
+    const select = el('oc-active-select');
+    const hidden = el('oc-allowed-hidden');
+    const status = el('oc-model-status');
+    const chip = el('oc-active-chip');
+    const count = el('oc-allowed-count');
+    const note = el('oc-allowlist-note');
+    const list = el('oc-model-list');
+    const searchInput = el('oc-model-search');
+
+    function sync() {
+      hidden.value = Array.from(allowed).join(', ');
+      const pool = allowed.size ? allModels.filter(m => allowed.has(m)) : allModels.slice();
+      if (activeModel && !pool.includes(activeModel)) pool.unshift(activeModel);
+      let opts = '<option value="">Choose a model…</option>' + pool.map(m => '<option value="' + h(m) + '"' + (m === activeModel ? ' selected' : '') + '>' + h(m) + '</option>').join('');
+      select.innerHTML = opts;
+      select.value = activeModel;
+      count.textContent = allowed.size ? (allowed.size + ' allowed') : ('no allowlist — all ' + allModels.length + ' models selectable');
+      note.textContent = allowed.size
+        ? 'Only ticked models appear in the active-model picker. Uncheck a model to keep it out of studio productions; press Use on a row to both allow and activate it.'
+        : 'No allowlist is set, so every model listed by OpenCode can be selected above. Tick trusted models below (or press Use) to restrict the picker to them.';
+      let banner;
+      if (!allModels.length) {
+        banner = '<div class="banner bad">OpenCode returned no models. Check that OpenCode is installed and `opencode models` works, then reload Settings.</div>';
+        chip.textContent = 'no models found';
+        chip.className = 'chip failed';
+      } else if (!activeModel) {
+        banner = '<div class="banner warn"><strong>No studio model selected.</strong> New live productions are blocked with <span class="mono">opencode_model_required</span> until you choose an allowed model here.</div>';
+        chip.textContent = 'model required';
+        chip.className = 'chip warn';
+      } else if (allowed.size && !allowed.has(activeModel)) {
+        banner = '<div class="banner bad"><strong>Active model is not in the allowlist.</strong> Tick <span class="mono">' + h(activeModel) + '</span> below, choose another allowed model, or clear the allowlist. Saving this mismatch is rejected.</div>';
+        chip.textContent = 'not allowed';
+        chip.className = 'chip failed';
+      } else if (!models.includes(activeModel)) {
+        banner = '<div class="banner warn"><strong>' + h(activeModel) + '</strong> is not currently listed by OpenCode. It may fail when a stage runs; pick a listed model unless you know this ID is valid.</div>';
+        chip.textContent = activeModel;
+        chip.className = 'chip warn';
+      } else {
+        banner = '<div class="banner ok">Live productions will use <span class="mono">' + h(activeModel) + '</span> and log it with elapsed time, tool-call count and tokens on every AI stage.</div>';
+        chip.textContent = activeModel;
+        chip.className = 'chip accent';
+      }
+      status.innerHTML = banner;
+    }
+
+    function paintList() {
+      const q = search.trim().toLowerCase();
+      const filtered = allModels.filter(m => !q || m.toLowerCase().includes(q));
+      if (!filtered.length) {
+        list.innerHTML = '<div class="empty" style="padding:18px"><strong>No models match “' + h(search.trim()) + '”</strong>Try a provider name like <span class="mono">anthropic</span> or <span class="mono">openrouter</span>.</div>';
+        return;
+      }
+      let html = '';
+      let provider = '';
+      filtered.forEach(m => {
+        const p = m.split('/')[0];
+        if (p !== provider) {
+          provider = p;
+          const total = allModels.filter(x => x.split('/')[0] === p).length;
+          html += '<div class="model-provider"><span>' + h(p) + '</span><span class="muted tiny">' + total + '</span></div>';
+        }
+        const isActive = m === activeModel;
+        html += '<div class="model-row' + (isActive ? ' active' : '') + '">' +
+          '<label class="model-check"><input type="checkbox" data-model="' + h(m) + '"' + (allowed.has(m) ? ' checked' : '') + ' /><span class="mono">' + h(m) + '</span></label>' +
+          '<button type="button" class="btn tiny-btn' + (isActive ? ' primary' : '') + '" data-use="' + h(m) + '">' + (isActive ? '✓ Active' : 'Use') + '</button></div>';
+      });
+      list.innerHTML = html;
+    }
+
+    select.addEventListener('change', () => {
+      activeModel = select.value;
+      sync();
+    });
+    searchInput.addEventListener('input', () => { search = searchInput.value; paintList(); });
+    list.addEventListener('change', (ev) => {
+      const cb = ev.target.closest('input[data-model]');
+      if (!cb) return;
+      const m = cb.dataset.model;
+      if (cb.checked) allowed.add(m); else allowed.delete(m);
+      sync();
+    });
+    list.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-use]');
+      if (!btn) return;
+      const m = btn.dataset.use;
+      activeModel = m;
+      allowed.add(m);
+      sync();
+      paintList();
+    });
+    el('oc-clear-allowlist').addEventListener('click', () => {
+      allowed.clear();
+      sync();
+      paintList();
+    });
+
+    sync();
+    paintList();
+  }
+
   async function renderSettings(view) {
     const data = await api('/api/settings');
     const s = data.settings || {};
     state.settings = s;
     let models = [];
-    try { models = (await api('/api/opencode/models')).models || []; } catch (e) { /* optional */ }
+    let modelsError = '';
+    try { models = (await api('/api/opencode/models')).models || []; } catch (e) { modelsError = (e && e.message) || 'unavailable'; }
     let targets = [];
     try { targets = (await api('/api/hermes/targets')).targets || []; } catch (e) { /* optional */ }
+    renderSettingsField._targets = targets;
     const groups = SETTING_FIELDS.map(([title, fields]) => {
-      const body = fields.map(([key, label, type, options, hint]) => {
-        const val = s[key] != null ? String(s[key]) : '';
-        let input;
-        if (type === 'select') input = '<select class="input" data-setting="' + key + '">' + options.map(o => '<option value="' + h(o) + '"' + (o === val ? ' selected' : '') + '>' + h(o) + '</option>').join('') + '</select>';
-        else if (key === 'opencode.model') input = '<input class="input" data-setting="' + key + '" list="oc-models" value="' + h(val) + '" placeholder="provider/model (empty = OpenCode default)" /><datalist id="oc-models">' + models.slice(0, 200).map(m => '<option value="' + h(m) + '"></option>').join('') + '</datalist>';
-        else if (key === 'hermes.target') input = '<input class="input" data-setting="' + key + '" list="hermes-targets" value="' + h(val) + '" placeholder="whatsapp:…" /><datalist id="hermes-targets">' + targets.map(t => '<option value="' + h(t) + '"></option>').join('') + '</datalist>';
-        else if (key === 'youtube.client_secret_path') input = '<input class="input" data-setting="' + key + '" value="' + h(val) + '" placeholder="/path/to/client_secret_*.json" />';
-        else input = '<input class="input" data-setting="' + key + '" type="' + (type === 'number' ? 'number' : 'text') + '" value="' + h(val) + '" />';
-        return '<div class="field' + (key === 'sensitive.keywords' || key === 'opencode.model' ? ' span-2' : '') + '"><label>' + h(label) + ' <span class="muted mono" style="font-weight:400">' + h(key) + '</span></label>' + input + (hint ? '<div class="hint">' + h(hint) + '</div>' : '') + '</div>';
-      }).join('');
+      const body = fields.map(([key, label, type, options, hint]) => renderSettingsField(s, key, label, type, options, hint)).join('');
       return '<div class="card" style="margin-bottom:16px"><div class="card-title">' + h(title) + '</div><div class="form-grid">' + body + '</div></div>';
     }).join('');
     const yt = data.youtube_status || {};
     view.innerHTML = '<div class="row spread" style="margin-bottom:14px"><span class="muted tiny">Settings are stored in SQLite. Secrets (OAuth tokens, API token) live in 0600 files and are never returned by the API.</span><div class="row"><button class="btn" id="st-reload">Discard changes</button><button class="btn primary" id="st-save">Save settings</button></div></div>' +
       '<div class="banner ' + (yt.connected ? 'ok' : 'warn') + '" style="margin-bottom:16px">YouTube OAuth: ' + (yt.connected ? 'connected' : 'not connected') + ' · client secret ' + (yt.client_secret_present ? 'present' : 'missing') + ' · <a class="link" href="#/diagnostics">manage in Diagnostics →</a></div>' +
+      opencodeCardHtml(s) +
+      (modelsError ? '<div class="banner warn" style="margin-bottom:16px">Could not list OpenCode models (' + h(modelsError) + '). The model picker shows only the currently saved values.</div>' : '') +
       groups;
+    mountOpenCodeCard(s, models);
     el('st-save').addEventListener('click', async () => {
       const btn = el('st-save'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Saving…';
       const payload = {};
-      document.querySelectorAll('[data-setting]').forEach(inp => { payload[inp.dataset.setting] = inp.value.trim(); });
-      try { const res = await api('/api/settings', { method: 'PUT', body: JSON.stringify({ settings: payload }) }); toast('Saved ' + res.updated.length + ' settings', 'ok'); render(); }
+      document.querySelectorAll('[data-setting]').forEach(inp => {
+        const key = inp.dataset.setting;
+        const val = inp.value.trim();
+        if (key === 'opencode.allowed_models') {
+          const norm = parseModelList(val).join(',');
+          if (norm !== parseModelList(s[key] || '').join(',')) payload[key] = norm;
+        } else {
+          const orig = s[key] != null ? String(s[key]).trim() : '';
+          if (val !== orig) payload[key] = val;
+        }
+      });
+      if (!Object.keys(payload).length) {
+        toast('No changes to save');
+        btn.disabled = false; btn.textContent = 'Save settings';
+        return;
+      }
+      try { const res = await api('/api/settings', { method: 'PUT', body: JSON.stringify({ settings: payload }) }); toast('Saved ' + res.updated.length + ' setting' + (res.updated.length === 1 ? '' : 's'), 'ok'); render(); }
       catch (e) { toastErr(e); btn.disabled = false; btn.textContent = 'Save settings'; }
     });
     el('st-reload').addEventListener('click', () => render());

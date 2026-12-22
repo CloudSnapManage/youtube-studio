@@ -69,7 +69,7 @@ The service uses `%h/.local/bin/studio-daemon serve` and restarts on failure. Lo
 ## 6. Configuration after install
 
 1. Open **Diagnostics** → Refresh dependencies; verify ffmpeg, yt-dlp, hyperframes, hermes, opencode, qwen3-tts, GPU.
-2. **Settings**: choose the default engine mode, OpenCode model (leave empty for the OpenCode default), Qwen python/model/device/dtype, Hyperframes fps/quality, YouTube visibility (default `unlisted`).
+2. **Settings**: choose the default engine mode. In **Settings → OpenCode**, search the models listed by OpenCode, tick the trusted ones (or press **Use** on one) and select the active studio model — live productions cannot start without one, and the OpenCode default is never used silently. Also review the research budget (`research.timeout_seconds`, `research.max_sources`, tool policy) and Qwen python/model/device/dtype, Hyperframes fps/quality, YouTube visibility (default `unlisted`).
 3. **Voice Personas**: test a sample to confirm local Qwen3-TTS works on your GPU.
 4. **YouTube** (optional): place the OAuth client secret JSON somewhere private (mode 0600), set `youtube.client_secret_path`, click **Connect YouTube** in Diagnostics, complete consent in the browser. The redirect URI must be `http://127.0.0.1:47822/oauth2callback`.
 5. **Hermes** (optional): set `hermes.enabled=true`, `hermes.target=whatsapp:<Name>`, and click **Test** in Diagnostics. For inbound WhatsApp commands, review and manually install `packaging/hermes-studio-bridge/` per its README.

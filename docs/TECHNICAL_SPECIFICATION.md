@@ -74,7 +74,9 @@ Errors use `{"error":{"code","message","guidance","retryable"}}`.
 
 ## 6. Settings validation
 
-`PUT /api/settings` validates known keys: enum values (`engine.mode`, `youtube.visibility`, `qwen.device`, `qwen.dtype`, approval default), integer ranges for timeouts/ports, path/URL checks, and refuses secret keys in the ordinary settings table. Unknown keys are rejected.
+`PUT /api/settings` validates known keys: enum values (`engine.mode`, `youtube.visibility`, `qwen.device`, `qwen.dtype`, approval default), booleans (`opencode.allow_tools`, `hermes.enabled`, approval flags), integer ranges for timeouts/ports (`research.timeout_seconds` 5–3600, `research.max_sources` 1–50, `opencode.max_tool_calls` 0–50), `provider/model` syntax and allowlist consistency for `opencode.model`/`opencode.allowed_models` (normalized de-duplicated comma list; selected model must be in a non-empty allowlist), path/URL checks, and refuses secret keys in the ordinary settings table. Unknown keys are rejected. All payload values are validated before any write, so a rejected request changes nothing.
+
+OpenCode model rules: live job creation requires an explicit allowlisted `opencode.model` (or a job snapshot model); no code path falls back to OpenCode's own default. Stage config snapshots include model, tool policy, and research budget keys so changing settings invalidates downstream AI stages as expected. Prompt budgets (`ai_timeout`, `ai_tools_disabled`, `ai_tool_budget_exceeded`) interrupt and delete the OpenCode session.
 
 ## 7. Scheduler
 

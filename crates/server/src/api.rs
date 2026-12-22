@@ -71,15 +71,19 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Valu
             })
         })
         .collect();
+    let active_count = jobs
+        .iter()
+        .filter(|j| !matches!(j.state(), JobState::Completed | JobState::Cancelled))
+        .count();
     let recent = state.db.list_activity(30, None)?;
     let assets = state.db.list_assets()?;
     let personas = state.db.list_personas()?;
     let schedules = state.db.list_schedules()?;
     let deps = state.db.list_dependencies()?;
-    let resources = system::read_resources(&state.paths);
+    let resources = system::read_resources_with_gpu(&state.paths).await;
     Ok(Json(json!({
         "daemon": {"version": env!("CARGO_PKG_VERSION"), "uptime_seconds": state.started_at.elapsed().as_secs(), "port": state.port, "data_dir": state.paths.data_dir},
-        "jobs": {"active": jobs.len(), "archived": archived, "by_status": counts},
+        "jobs": {"active": active_count, "total": jobs.len(), "archived": archived, "by_status": counts},
         "awaiting_attention": awaiting,
         "recent_activity": recent,
         "assets": {"count": assets.len(), "total_bytes": assets.iter().map(|a| a.size).sum::<i64>()},
@@ -108,6 +112,7 @@ pub async fn list_jobs(State(state): State<Arc<AppState>>, Query(q): Query<HashM
             "approval_profile": j.approval_profile, "sensitive": j.sensitive, "engine_mode": j.engine_mode, "resolution": j.resolution,
             "voice_persona_name": j.voice_persona_name, "created_at": j.created_at, "updated_at": j.updated_at, "completed_at": j.completed_at,
             "archived": j.archived, "error_code": j.error_code, "error_message": j.error_message, "youtube_video_id": j.youtube_video_id,
+            "model": j.settings_snapshot.get("opencode.model").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()),
         }));
     }
     Ok(Json(json!({"jobs": out})))
@@ -664,12 +669,13 @@ pub async fn run_schedule_now(State(state): State<Arc<AppState>>, Path(id): Path
 // ------------------------- settings -------------------------
 
 const ALLOWED_SETTINGS: &[&str] = &[
-    "engine.mode", "opencode.model", "opencode.timeout_seconds", "qwen.python", "qwen.model", "qwen.device", "qwen.dtype",
-    "qwen.timeout_seconds", "hyperframes.bin", "hyperframes.quality", "hyperframes.fps", "render.timeout_seconds",
-    "hermes.enabled", "hermes.bin", "hermes.target", "hermes.allowed_senders", "youtube.visibility",
-    "youtube.client_secret_path", "youtube.category_id", "youtube.timeout_seconds", "approval.default_profile",
-    "approval.asset_review_human", "approval.manual_edit_enabled", "sensitive.keywords", "scheduler.poll_seconds",
-    "assets.confirm_large_bytes",
+    "engine.mode", "opencode.model", "opencode.allowed_models", "opencode.allow_tools", "opencode.max_tool_calls",
+    "opencode.timeout_seconds", "research.timeout_seconds", "research.max_sources", "qwen.python", "qwen.model",
+    "qwen.device", "qwen.dtype", "qwen.timeout_seconds", "hyperframes.bin", "hyperframes.quality", "hyperframes.fps",
+    "render.timeout_seconds", "hermes.enabled", "hermes.bin", "hermes.target", "hermes.allowed_senders",
+    "youtube.visibility", "youtube.client_secret_path", "youtube.category_id", "youtube.timeout_seconds",
+    "approval.default_profile", "approval.asset_review_human", "approval.manual_edit_enabled", "sensitive.keywords",
+    "scheduler.poll_seconds", "assets.confirm_large_bytes",
 ];
 
 fn validate_setting(key: &str, value: &str) -> StudioResult<()> {
@@ -680,6 +686,16 @@ fn validate_setting(key: &str, value: &str) -> StudioResult<()> {
         "opencode.timeout_seconds" | "qwen.timeout_seconds" | "render.timeout_seconds" | "youtube.timeout_seconds" | "scheduler.poll_seconds" => {
             if v.parse::<u64>().map(|n| n == 0 || n > 86400).unwrap_or(true) { return Err(err("must be a number of seconds between 1 and 86400")); }
         }
+        "research.timeout_seconds" => {
+            if v.parse::<u64>().map(|n| n < 5 || n > 3600).unwrap_or(true) { return Err(err("must be a number of seconds between 5 and 3600")); }
+        }
+        "research.max_sources" => {
+            if v.parse::<usize>().map(|n| n == 0 || n > 50).unwrap_or(true) { return Err(err("must be between 1 and 50")); }
+        }
+        "opencode.max_tool_calls" => {
+            if v.parse::<usize>().map(|n| n > 50).unwrap_or(true) { return Err(err("must be between 0 and 50")); }
+        }
+        "opencode.allow_tools" => if v != "true" && v != "false" { return Err(err("must be true or false")); },
         "hyperframes.fps" => if v.parse::<u32>().map(|n| n < 1 || n > 120).unwrap_or(true) { return Err(err("must be between 1 and 120")); },
         "hyperframes.quality" => if !["draft", "looks", "delivery"].contains(&v) { return Err(err("must be draft, looks, or delivery")); },
         "youtube.visibility" => if !["private", "unlisted", "public"].contains(&v) { return Err(err("must be private, unlisted, or public")); },
@@ -689,8 +705,11 @@ fn validate_setting(key: &str, value: &str) -> StudioResult<()> {
         "youtube.client_secret_path" => if !v.is_empty() && !std::path::Path::new(v).is_file() { return Err(err("file does not exist")); },
         "opencode.model" => {
             if !v.is_empty() {
-                if v.contains(char::is_whitespace) || !v.contains('/') { return Err(err("must look like provider/model")); }
+                opencode::validate_model_ref(v).map_err(|e| err(&e.message))?;
             }
+        }
+        "opencode.allowed_models" => {
+            opencode::normalize_model_list(v).map_err(|e| err(&e.message))?;
         }
         _ => {}
     }
@@ -699,7 +718,7 @@ fn validate_setting(key: &str, value: &str) -> StudioResult<()> {
 
 pub async fn get_settings(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let mut map = state.db.all_settings()?;
-    let resources = system::read_resources(&state.paths);
+    let resources = system::read_resources_with_gpu(&state.paths).await;
     let yt = youtube::oauth_status(&state.paths, map.get("youtube.client_secret_path").map(|s| s.as_str()).unwrap_or(""));
     let token = map.remove("api-token");
     drop(token);
@@ -714,7 +733,7 @@ pub async fn get_settings(State(state): State<Arc<AppState>>) -> ApiResult<Json<
 pub async fn put_settings(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResult<Json<Value>> {
     let v = parse_body(&body);
     let obj = v.get("settings").and_then(|s| s.as_object()).or_else(|| v.as_object()).ok_or_else(|| StudioError::validation("Expected a settings object"))?;
-    let mut changed = Vec::new();
+    let mut pending: Vec<(String, String)> = Vec::new();
     for (k, val) in obj {
         if k == "api-token" || k.contains("password") || k.contains("secret_token") {
             return Err(StudioError::validation(format!("Setting '{k}' is not allowed via the API")).into());
@@ -729,7 +748,42 @@ pub async fn put_settings(State(state): State<Arc<AppState>>, body: Bytes) -> Ap
             _ => return Err(StudioError::validation(format!("Setting '{k}' must be a string, number or boolean")).into()),
         };
         validate_setting(k, &s)?;
-        state.db.set_setting(k, s.trim())?;
+        let stored = if k == "opencode.allowed_models" {
+            opencode::normalize_model_list(&s)?
+        } else {
+            s.trim().to_string()
+        };
+        pending.push((k.clone(), stored));
+    }
+    // Model selection and the allowlist must stay consistent even when updated together.
+    if pending.iter().any(|(k, _)| k == "opencode.model" || k == "opencode.allowed_models") {
+        let current = state.db.all_settings()?;
+        let model = pending
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "opencode.model")
+            .map(|(_, v)| v.clone())
+            .or_else(|| current.get("opencode.model").cloned())
+            .unwrap_or_default();
+        let allowed_raw = pending
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "opencode.allowed_models")
+            .map(|(_, v)| v.clone())
+            .or_else(|| current.get("opencode.allowed_models").cloned())
+            .unwrap_or_default();
+        let allowed = opencode::parse_model_list(&allowed_raw);
+        if !model.trim().is_empty() && !allowed.is_empty() && !allowed.iter().any(|m| m == model.trim()) {
+            return Err(StudioError::validation(format!(
+                "Selected OpenCode model '{}' must be one of the allowed studio models. Add it to the allowed list or choose a different model.",
+                model.trim()
+            ))
+            .into());
+        }
+    }
+    let mut changed = Vec::new();
+    for (k, stored) in &pending {
+        state.db.set_setting(k, stored)?;
         changed.push(k.clone());
     }
     if changed.iter().any(|k| k == "hermes.enabled" || k == "hermes.target") {
@@ -752,7 +806,7 @@ pub async fn diagnostics(State(state): State<Arc<AppState>>) -> ApiResult<Json<V
     }
     let settings = state.engine.settings();
     let yt = youtube::oauth_status(&state.paths, settings.get("youtube.client_secret_path").map(|s| s.as_str()).unwrap_or(""));
-    let resources = system::read_resources(&state.paths);
+    let resources = system::read_resources_with_gpu(&state.paths).await;
     let opencode_models: Vec<String> = opencode::OpenCodeClient::list_models().await.unwrap_or_default();
     let hermes_targets = match settings.get("hermes.bin").map(|s| s.as_str()).unwrap_or("hermes") {
         bin => hermes::list_targets(bin).await.unwrap_or_default(),

@@ -224,7 +224,12 @@ CREATE TABLE IF NOT EXISTS system_dependencies (
 pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[
     ("engine.mode", "live"),
     ("opencode.model", ""),
+    ("opencode.allowed_models", ""),
+    ("opencode.allow_tools", "false"),
+    ("opencode.max_tool_calls", "4"),
     ("opencode.timeout_seconds", "240"),
+    ("research.timeout_seconds", "120"),
+    ("research.max_sources", "5"),
     ("qwen.python", "/home/shrijan/qwen3-tts-env/bin/python"),
     ("qwen.model", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"),
     ("qwen.device", "cuda:0"),

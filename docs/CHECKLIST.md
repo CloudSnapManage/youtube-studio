@@ -29,6 +29,9 @@ Status legend: ✅ implemented and verified, ⚠️ implemented but live verific
 - ✅ Sources registry (source URLs stored with job; claims traceable to source IDs when provided).
 - ✅ Claim statuses confirmed/unverified/contradiction; no sources → `unverified` (no fabricated citations).
 - ✅ Structured scene JSON script; no filler prompts.
+- ✅ OpenCode model selection: searchable Settings picker from `/api/opencode/models` (447 models), allowlist checkboxes + Use, active model status/warnings; live jobs require an explicit allowlisted `opencode.model` (no silent OpenCode default); model pinned in job snapshot and logged with elapsed/tool calls/tokens in checkpoints; shown in New Production modal, job list, and workspace header/stage details.
+- ✅ Research budgets: `research.timeout_seconds` (default 120), `research.max_sources` (default 5, concurrent fetch with 15 s cap and 6000-char excerpts), tightened prompt (answer from sources/existing knowledge, no browsing); `opencode.allow_tools=false` all-deny session permissions; tool-call count budget; timeout/tool-budget violations interrupt + delete the OpenCode session (`ai_timeout`, `ai_tools_disabled`, `ai_tool_budget_exceeded`); live progress messages shown in running checkpoint.
+- ✅ Live-verified model pinning and tool-disabled research/script on a temporary `groq/openai/gpt-oss-20b` allowlist, then reset to empty awaiting the user's choice.
 
 ## Assets
 - ✅ Managed storage under data dir; provenance JSON; license default `unknown`, status `unverified` until user confirms/verifies.
@@ -68,5 +71,5 @@ Status legend: ✅ implemented and verified, ⚠️ implemented but live verific
 ## Documentation & testing
 - ✅ README, ARCHITECTURE, TECHNICAL_SPECIFICATION, INTEGRATIONS, DATABASE_SCHEMA, WORKFLOW, SECURITY, DEVELOPMENT, INSTALLATION, TROUBLESHOOTING, ROADMAP, CHANGELOG.
 - ✅ Verification record and this checklist; audit notes in `docs/audit/`.
-- ✅ 24 automated tests pass: start job → research → checkpoint → script → checkpoint → close/restart → recover at correct stage → completed artifacts not regenerated; failure injection for quota, Hermes down, TTS OOM, Hyperframe fail, interrupted download, DB recovery, external Hyperframe edits.
+- ✅ 32 automated tests pass: start job → research → checkpoint → script → checkpoint → close/restart → recover at correct stage → completed artifacts not regenerated; failure injection for quota, Hermes down, TTS OOM, Hyperframe fail, interrupted download, DB recovery, external Hyperframe edits; model-required/allowlist enforcement; OpenCode model payload, tool-disabled/tool-budget/timeout interrupt behavior against a fake OpenCode server.
 - ⚠️ Interrupted upload resume path is implemented in YouTube client but live resume not exercised without OAuth; unit-level upload code paths are covered by compilation and simulated flow.
