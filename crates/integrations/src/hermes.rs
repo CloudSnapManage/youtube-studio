@@ -64,3 +64,56 @@ pub async fn send_message(hermes_bin: &str, target: &str, message: &str) -> Stud
     let stdout = String::from_utf8_lossy(&out.stdout);
     Ok(serde_json::from_str(stdout.trim()).unwrap_or_else(|_| json!({"ok": true, "raw": stdout.trim()})))
 }
+
+
+/// Inspect the installed Hermes CLI for the exact transport-only capabilities the studio relies on.
+/// Returns a structured report instead of assuming support from `--version` alone.
+pub async fn inspect_capabilities(hermes_bin: &str) -> Value {
+    let version = match run_capture(hermes_bin, &["--version"], 5).await {
+        Ok((true, out, err)) => {
+            let text = if !out.trim().is_empty() { out } else { err };
+            Some(text.trim().chars().take(200).collect::<String>())
+        }
+        _ => None,
+    };
+    let help = run_capture(hermes_bin, &["send", "--help"], 8).await;
+    let (help_text, send_flags): (String, Vec<&str>) = match help {
+        Ok((ok, out, err)) if ok || !out.is_empty() || !err.is_empty() => {
+            let text = format!("{out}\n{err}").to_lowercase();
+            let flags = ["--to", "--file", "--json", "--list"]
+                .into_iter()
+                .filter(|flag| text.contains(flag))
+                .collect::<Vec<_>>();
+            (text, flags)
+        }
+        _ => (String::new(), Vec::new()),
+    };
+    let supports_send = send_flags.contains(&"--to") && send_flags.contains(&"--file") && send_flags.contains(&"--json");
+    let supports_list = send_flags.contains(&"--list");
+    let home = std::env::var("HOME").unwrap_or_default();
+    let plugin_dir = std::path::Path::new(&home).join(".hermes/plugins/studio-whatsapp-bridge");
+    let plugin_installed = plugin_dir.join("__init__.py").is_file() && plugin_dir.join("plugin.yaml").is_file();
+    let mut notes: Vec<String> = Vec::new();
+    if version.is_none() {
+        notes.push("Hermes CLI was not found; outbound notifications and inbound commands are unavailable.".into());
+    }
+    if version.is_some() && !supports_send {
+        notes.push("Hermes send transport flags (--to/--file/--json) were not verified from `hermes send --help`; notifications are not assumed to work.".into());
+    }
+    if !plugin_installed {
+        notes.push("Inbound WhatsApp bridge plugin is not installed in ~/.hermes/plugins; inbound commands require user-approved installation and gateway restart.".into());
+    }
+    json!({
+        "bin": hermes_bin,
+        "installed": version.is_some(),
+        "version": version,
+        "send_help_checked": !help_text.is_empty(),
+        "send_flags": send_flags,
+        "transport_send_supported": supports_send,
+        "list_targets_supported": supports_list,
+        "inbound_bridge_installed": plugin_installed,
+        "inbound_bridge_path": plugin_dir.to_string_lossy(),
+        "transport_only": true,
+        "notes": notes,
+    })
+}

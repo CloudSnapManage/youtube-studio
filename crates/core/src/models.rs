@@ -206,6 +206,99 @@ pub struct VoicePersona {
     pub sample_updated_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default = "default_voice_provider")]
+    pub provider: String,
+    #[serde(default = "default_voice_model")]
+    pub model: String,
+    #[serde(default)]
+    pub model_revision: String,
+    #[serde(default)]
+    pub speaker_identity: String,
+    #[serde(default)]
+    pub dialect_accent: String,
+    #[serde(default = "default_voice_speed")]
+    pub speed: f64,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub reference_audio: Option<String>,
+    #[serde(default)]
+    pub clone_config: Value,
+    #[serde(default = "default_supported_params")]
+    pub supported_params: Value,
+    #[serde(default)]
+    pub approved_at: Option<String>,
+    #[serde(default)]
+    pub approved_by: Option<String>,
+    #[serde(default = "default_reproducibility")]
+    pub reproducibility: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceProfile {
+    pub persona_id: String,
+    pub persona_name: String,
+    pub provider: String,
+    pub model: String,
+    pub model_revision: String,
+    pub speaker_identity: String,
+    pub language: String,
+    pub instruct: String,
+    pub dialect_accent: String,
+    pub speed: f64,
+    pub seed: Option<i64>,
+    pub reference_audio: Option<String>,
+    pub clone_config: Value,
+    pub supported_params: Value,
+    pub reproducibility: String,
+    pub approved_at: Option<String>,
+    pub approved_by: Option<String>,
+}
+
+impl VoicePersona {
+    pub fn profile(&self) -> VoiceProfile {
+        VoiceProfile {
+            persona_id: self.id.clone(),
+            persona_name: self.name.clone(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            model_revision: self.model_revision.clone(),
+            speaker_identity: self.speaker_identity.clone(),
+            language: self.language.clone(),
+            instruct: self.instruct.clone(),
+            dialect_accent: self.dialect_accent.clone(),
+            speed: self.speed,
+            seed: self.seed,
+            reference_audio: self.reference_audio.clone(),
+            clone_config: self.clone_config.clone(),
+            supported_params: self.supported_params.clone(),
+            reproducibility: self.reproducibility.clone(),
+            approved_at: self.approved_at.clone(),
+            approved_by: self.approved_by.clone(),
+        }
+    }
+}
+
+fn default_voice_provider() -> String { "qwen_tts".into() }
+fn default_voice_model() -> String { "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign".into() }
+fn default_voice_speed() -> f64 { 1.0 }
+fn default_supported_params() -> Value { serde_json::json!(["text", "language", "instruct"]) }
+fn default_reproducibility() -> String { "deterministic_greedy".into() }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HermesCommandRecord {
+    pub id: String,
+    pub message_id: Option<String>,
+    pub sender: String,
+    pub raw_command: String,
+    pub command: String,
+    pub job_id: Option<String>,
+    pub stage_id: Option<String>,
+    pub actor: Option<String>,
+    pub outcome: String,
+    pub reply: String,
+    pub artifact_versions: Value,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,7 +332,17 @@ pub struct DownloadRecord {
     pub confirm_large: bool,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default = "default_download_source")]
+    pub source: String,
+    #[serde(default)]
+    pub metadata: Value,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub license_status: Option<String>,
 }
+
+fn default_download_source() -> String { "user".into() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Schedule {

@@ -64,17 +64,17 @@ Artifacts are immutable versions under `artifacts/<job>/<artifact>/v<N>/`; each 
 - Artifacts: `GET /api/jobs/{id}/artifacts/{artifact_id}/versions`, `GET /api/artifact-versions/{version_id}`, `GET /api/artifact-versions/{version_id}/file` (supports HTTP Range).
 - Overview/activity: `GET /api/overview`, `GET /api/activity`.
 - Assets: `GET /api/assets`, `PATCH/DELETE /api/assets/{id}`, `GET /api/assets/{id}/file`, `GET/POST /api/downloads`, `POST /api/downloads/{id}/confirm`.
-- Personas: `GET/POST /api/personas`, `PUT/DELETE /api/personas/{id}`, `POST /api/personas/{id}/duplicate`, `POST /api/personas/{id}/sample`, `GET /api/personas/{id}/sample.wav`.
+- Personas: `GET/POST /api/personas`, `PUT/DELETE /api/personas/{id}`, `POST /api/personas/{id}/duplicate`, `POST /api/personas/{id}/approve`, `POST /api/personas/{id}/sample`, `GET /api/personas/{id}/sample.wav`.
 - Schedules: `GET/POST /api/schedules`, `PUT/DELETE /api/schedules/{id}`, `POST /api/schedules/{id}/run`.
 - Settings/diagnostics: `GET/PUT /api/settings`, `GET /api/diagnostics`, `POST /api/diagnostics/refresh`, `POST /api/diagnostics/youtube/connect`, `POST /api/diagnostics/youtube/disconnect`.
-- Hermes: `GET /api/hermes/targets`, `POST /api/hermes/test`, `POST /api/hermes/inbound`.
+- Hermes: `GET /api/hermes/targets`, `POST /api/hermes/test`, `POST /api/hermes/inbound` (strict deterministic commands), `GET /api/hermes/commands` (persisted inbound command/audit history).
 - Misc: `GET /api/opencode/models`, `POST /api/backup`, `POST /api/maintenance/cleanup`, `POST /api/shutdown`.
 
 Errors use `{"error":{"code","message","guidance","retryable"}}`.
 
 ## 6. Settings validation
 
-`PUT /api/settings` validates known keys: enum values (`engine.mode`, `youtube.visibility`, `qwen.device`, `qwen.dtype`, approval default), booleans (`opencode.allow_tools`, `hermes.enabled`, approval flags), integer ranges for timeouts/ports (`research.timeout_seconds` 5–3600, `research.max_sources` 1–50, `opencode.max_tool_calls` 0–50), `provider/model` syntax and allowlist consistency for `opencode.model`/`opencode.allowed_models` (normalized de-duplicated comma list; selected model must be in a non-empty allowlist), path/URL checks, and refuses secret keys in the ordinary settings table. Unknown keys are rejected. All payload values are validated before any write, so a rejected request changes nothing.
+`PUT /api/settings` validates known keys: enum values (`engine.mode`, `youtube.visibility`, `qwen.device` including `cuda:N`, `qwen.dtype`, approval default), booleans (`opencode.allow_tools`, `hermes.enabled`, approval flags), integer ranges for timeouts/ports (`research.timeout_seconds` 5–3600, `research.max_sources` 1–50, `opencode.max_tool_calls` 0–50, `assets.confirm_large_bytes`), `provider/model` syntax and allowlist consistency for `opencode.model`/`opencode.allowed_models` (normalized de-duplicated comma list; selected model must be in a non-empty allowlist), Hugging Face model-id syntax for `qwen.model` (exact cached availability/revision is enforced later by the TTS worker preflight), valid interpreter path (`qwen.python`), Hermes binary/target/binary-safe sender allowlist syntax (`hermes.allowed_senders`), path/URL checks, `sensitive.keywords` sanity, and refuses secret keys in the ordinary settings table. Unknown keys are rejected. All payload values are validated before any write, so a rejected request changes nothing.
 
 OpenCode model rules: live job creation requires an explicit allowlisted `opencode.model` (or a job snapshot model); no code path falls back to OpenCode's own default. Stage config snapshots include model, tool policy, and research budget keys so changing settings invalidates downstream AI stages as expected. Prompt budgets (`ai_timeout`, `ai_tools_disabled`, `ai_tool_budget_exceeded`) interrupt and delete the OpenCode session.
 
@@ -85,4 +85,4 @@ Schedules store `cron_expr` or `interval_minutes`, `topic`, `config`, `enabled`,
 ## 8. Modes
 
 - `live`: real OpenCode, Qwen3-TTS, yt-dlp/network assets, Hyperframes, FFmpeg, Pillow, YouTube.
-- `simulated`: deterministic local generation for every stage (including a simulated upload receipt with `simulated: true`), used by tests and for offline UI evaluation. The upload gate and approval semantics are identical to live mode.
+- `simulated`: deterministic local test-run mode for every stage (including a simulated upload receipt with `simulated: true`), used by tests and offline UI evaluation. Job creation snapshots all settings and the voice profile; test runs are labeled `[TEST RUN]` and isolated under `artifacts/test-runs/`, `projects/test-runs/`, `tmp/jobs/test-runs/`. The upload gate and approval semantics are identical to live mode; simulated approvals are job-scoped and cannot satisfy live productions.

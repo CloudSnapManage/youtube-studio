@@ -43,13 +43,16 @@
 
 - **Download failed** — the `.part` file is kept; click Retry to resume via HTTP Range. Servers without Range support restart from zero. The structured error includes the cause.
 - **Download needs confirmation** — files over 1 GB require explicit `confirm_large` confirmation in the UI/API.
-- **License unknown/unverified** — expected for discovered assets. Edit the asset in the Asset Library to declare a license (sets `user_declared`) or mark verified.
+- **License unknown/unverified** — expected for discovered assets. Edit the asset in the Asset Library to declare a license (sets `user_declared`) or mark verified; attribution/source are shown from provenance. Unknown licenses are never assumed free.
+- **Webpage URL downloaded as HTML** — prevented by validation: pages are inspected for media/metadata and rejected if they contain no relevant media; raw downloads reject non-media `Content-Type`. Use the extracted candidate media URL or let auto-discovery run with `asset_urls` empty.
+- **Automatic discovery found nothing** — inspect `asset_plan.json` failures/candidates (Openverse availability, topic relevance, no media in provided pages). Failures are reported rather than fabricating assets.
+- **Voice narration differs from reviewed sample / stops with model error** — the job pins the approved voice profile and exact model revision at creation; changing settings mid-job cannot alter it. If the cached model/revision is missing, the worker reports `tts_model_unavailable`/`tts_model_revision_mismatch` instead of downloading or switching. Create a new approved profile/job after restoring the model.
 - **yt-dlp errors** — site changes or network restrictions; update yt-dlp. Only http/https URLs are accepted.
 
 ## Hermes / WhatsApp
 
-- **Notifications not arriving** — set `hermes.enabled=true`, `hermes.target=whatsapp:<Name>` (list targets with `hermes send --list whatsapp`), and use **Diagnostics → Hermes test**. Failures are logged as `hermes_notify_failed` and never block jobs. Check the Hermes gateway is running.
-- **Inbound commands ignored** — the optional bridge plugin must be installed and enabled (see `packaging/hermes-studio-bridge/README.md`), the sender must be in `STUDIO_HERMES_ALLOWED_SENDERS`/`hermes-bridge.json` and in the daemon's `hermes.allowed_senders` (or fallback `hermes.target`), and the command must start with `status`, `jobs`/`list`, `approve `, `reject ` or `changes `. Do not poll the Hermes bridge `/messages` endpoint directly; it drains the queue.
+- **Notifications not arriving** — set `hermes.enabled=true`, `hermes.target=whatsapp:<Name>` (list targets with `hermes send --list whatsapp`), and use **Diagnostics → Hermes test**. Diagnostics shows verified transport flags and bridge plugin state. Failures are logged as `hermes_notify_failed` and leave the workflow paused at its gate; they never advance approvals. Check the Hermes gateway is running.
+- **Inbound commands ignored/rejected** — the optional bridge plugin must be installed and enabled (see `packaging/hermes-studio-bridge/README.md`), the sender must exactly match `STUDIO_HERMES_ALLOWED_SENDERS`/`hermes-bridge.json` and the daemon's `hermes.allowed_senders` (or fallback `hermes.target`). Canonical commands are `STATUS`/`JOBS`/`LIST`, `APPROVE [job] <stage>`, `REJECT [job] <stage> [reason]`, `FEEDBACK [job] <stage>: <text>`; stage/job must match the current pending human gate. Unauthorized/malformed/wrong-stage/duplicate commands are rejected without mutation and recorded in command history (`GET /api/hermes/commands`). Do not poll the Hermes bridge `/messages` endpoint directly; it drains the queue.
 - **Plugin installation** — the studio never installs it silently; it requires your approval.
 
 ## YouTube

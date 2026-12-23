@@ -58,3 +58,55 @@ Environment: daemon `./target/debug/studio-daemon serve` on `127.0.0.1:47821`, O
 | UI (headless Chromium + CDP) | Settings → OpenCode shows 447 models in provider groups, search `gpt-oss-20b` → 3 matches; pressing **Use** on `groq/openai/gpt-oss-20b` set allowlist + active select + ok banner; Save persisted `opencode.model=groq/openai/gpt-oss-20b`, `opencode.allowed_models=groq/openai/gpt-oss-20b`, toast "Saved 31 settings"; reset via API afterwards. New Production modal: without model → warn banner and submit blocked with toast; with model → ok banner "Live AI stages use groq/openai/gpt-oss-20b"; simulated note switches correctly. Production Workspace header shows `AI GROQ/OPENAI/GPT-OSS-20B` chip; dashboard/finished/activity/diagnostics screenshots captured and inspected |
 | Overview / resources fixes | `/api/overview` now reports active 0 / total 3 / `cancelled: 3` (matches UI); resources include GPU `NVIDIA GeForce RTX 4050 Laptop GPU` with VRAM/utilization after restart |
 | Docs | README, INSTALLATION, INTEGRATIONS, TECHNICAL_SPECIFICATION, TROUBLESHOOTING, CHANGELOG, VERIFICATION, CHECKLIST, CONTINUATION updated |
+
+## Post-testing engineering remediation verification (2026-12-22)
+
+Full evidence and per-issue statuses are in `docs/POST_TESTING_ENGINEERING_REPORT.md`; the issue inventory/root causes are in `docs/POST_TESTING_ENGINEERING_AUDIT.md`.
+
+### Automated tests
+
+- `cargo test --workspace` — **43 passed, 0 failed**:
+  - `studio-core` unit: 11
+  - `studio-db` unit: 3
+  - `studio-integrations` unit: 7
+  - `studio-integrations` `tests/assets_discovery.rs`: 3
+  - `studio-integrations` `tests/failures.rs`: 3
+  - `studio-integrations` `tests/opencode_budget.rs`: 3
+  - `studio-server` unit (Hermes parser/allowlist): 3
+  - `studio-workflow` `tests/pipeline.rs`: 10
+  - `youtube-studio` desktop and doc-tests: 0
+- `cargo check --workspace` — exit 0 (warnings only; no errors). `cargo clippy --workspace --all-targets` — exit 0 (warnings only, including pre-existing workspace/import warnings).
+- `python3 packaging/hermes-studio-bridge/test_bridge.py -v` — **8/8 passed** (exact sender matching, command-shape extraction, bearer loopback transport, empty `reply_to`, unauthorized consumed without HTTP, daemon error never falls through to LLM, plain chat/non-WhatsApp passthrough).
+- `python3 -m py_compile packaging/hermes-studio-bridge/__init__.py python/qwen_tts_worker.py` and `node --check frontend/app.js` — pass.
+- `cargo fmt --check` — workspace-wide pre-existing formatting diffs remain in multiple files; Rust compiles/tests pass. Not auto-formatted globally to avoid touching unrelated files.
+
+### Isolated daemon/API + headless UI verification (no live data touched)
+
+- Isolated daemon on `127.0.0.1:47841` with data dir `/tmp/opencode/smoke-daemon`, simulated engine mode; 45/45 scripted checks passed: health; simulated job to final gate; sender spoof HTTP 403 with no mutation; bad bearer 401; malformed/unknown commands rejected with no mutation; STATUS/JOBS/LIST with `[TEST RUN]`; wrong stage/unknown job rejected; approve research; duplicate message-ID replay does not approve next gate; FEEDBACK regenerates script v2 and returns to gate; approve script advances to sample review; REJECT registers approval history and cancels job (`review_rejected`); cancelled-job command rejected; persisted `hermes_commands` history correct; actor not double-prefixed; diagnostics exposes `hermes_capabilities`; persona profile fields exposed.
+- Headless Chromium (CDP, cache disabled, tokenized loopback URL) — all checks passed:
+  - dark `color-scheme`, dark background/input/select/option styling, zero detected white-on-white text combinations in Settings, visible keyboard focus outline;
+  - Settings section navigation (7 sections), `#/settings/<anchor>` deep link scrolls + activates after mount;
+  - `#/configuration` → Settings and `#/tools` → Diagnostics aliases;
+  - delayed render-race checks keep destination content and active nav (settings→assets, activity→settings);
+  - New Production modal has `role=dialog`/`aria-modal`, focus starts inside, Tab cycling stays trapped, Escape closes and restores focus to opener;
+  - Voice Personas view shows pinned model, provider, approved profile, reproducibility, model revision;
+  - asset download through local HTTP fixture shows license, attribution and source in asset card and downloads table;
+  - simulated job workspace shows `TEST RUN (simulated)` banner/chip and final publishing approval.
+- Screenshots saved under `/tmp/opencode/ui-*-after.png` (outside repo).
+
+### Real cached Qwen3-TTS smoke
+
+- Ran `python/qwen_tts_worker.py` with cached `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` revision `5ecdb67327fd37bb2e042aab12ff7391903235d3`, three fresh paragraphs, `speed=1.05`, `seed=42`, deterministic greedy decoding.
+- Result: `ok: true`, 3 files in 43.2 s (model load ~7 s), all `pcm_s16le` 24 kHz mono: 16.55 s / 10.61 s / 8.62 s; FFmpeg `volumedetect` mean −22.2/−23.5/−20.6 dB (non-silent). Each file's `generation_config` matched pinned model/revision/provider/language/instruct/speed+`speed_applied`/seed/decoding and segment ID/text. Unavailable model smoke returned structured `tts_model_unavailable` without download/fallback.
+- Note: the actual cached revision ends in `...d3` (not `...d35`); the worker preflight caught the initial mismatch as designed and returned `tts_model_revision_mismatch` before synthesis.
+
+### Migration safety on existing DB copy
+
+- Copied live `studio.db` to `/tmp/opencode/migrate-copy/studio.db`, started new daemon on port `47842` with that data dir. Migrations `0001_initial`, `0002_voice_profiles_hermes_commands`, `0003_download_metadata` applied cleanly; existing rows preserved (`jobs=4` raw, 3 non-archived via API, `approvals=19`, `artifacts=51`, `checkpoints=55`, `voice_personas=1`), additive persona/download columns and empty `hermes_commands` present; settings/jobs/personas APIs worked. Live data directory/DB untouched.
+
+### Still blocked on explicit user action
+
+- Hermes inbound bridge plugin installation/enablement in `~/.hermes/plugins` and a live WhatsApp round-trip; plugin remains packaged only.
+- YouTube OAuth client-secret choice/consent and live upload.
+- Live OpenCode production with an explicit user-selected model (settings remain unset after verification; live jobs blocked until user picks one).
+- Qwen custom voice/clone extra model downloads/storage.

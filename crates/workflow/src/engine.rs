@@ -43,6 +43,7 @@ pub struct Engine {
     pub paths: AppPaths,
     pub db: Arc<Database>,
     tasks: Mutex<HashMap<String, JoinHandle<()>>>,
+    action_lock: tokio::sync::Mutex<()>,
     shutdown: AtomicBool,
 }
 
@@ -52,12 +53,37 @@ impl Engine {
             paths,
             db,
             tasks: Mutex::new(HashMap::new()),
+            action_lock: tokio::sync::Mutex::new(()),
             shutdown: AtomicBool::new(false),
         })
     }
 
     pub fn settings(&self) -> HashMap<String, String> {
         self.db.all_settings().unwrap_or_default()
+    }
+
+    /// Resolve the effective configuration for a job from its pinned snapshot. Values present in
+    /// the snapshot are authoritative for every stage; legacy jobs without a full snapshot fall
+    /// back to current settings only for keys that were never captured.
+    pub fn effective_settings(&self, job: &Job) -> HashMap<String, String> {
+        let mut map = self.settings();
+        map.remove("api-token");
+        if let Some(obj) = job.settings_snapshot.as_object() {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    map.insert(k.clone(), s.to_string());
+                } else if v.is_boolean() || v.is_number() {
+                    map.insert(k.clone(), v.to_string());
+                }
+            }
+        }
+        map.insert("engine.mode".into(), job.engine_mode.clone());
+        map
+    }
+
+    /// Mode-aware storage dirs for a job (simulated test runs live in `test-runs` namespaces).
+    fn job_tmp_dir(&self, job: &Job) -> std::path::PathBuf {
+        self.paths.job_tmp_dir_for_mode(&job.id, &job.engine_mode)
     }
 
     pub fn setting(&self, key: &str, default: &str) -> String {
@@ -212,7 +238,7 @@ impl Engine {
             job.updated_at = now_rfc3339();
             let _ = self.db.update_job(&job);
             let mut stage = stages.remove(idx);
-            let settings = self.settings();
+            let settings = self.effective_settings(&job);
             let flow = match self.process_stage(&mut job, &mut stage, &settings).await {
                 Ok(f) => f,
                 Err(e) => {
@@ -399,7 +425,8 @@ impl Engine {
             }
         }
         let version = self.db.next_version_number(&art.id)?;
-        let dir = self.paths.artifacts_dir.join(job_id).join(&art.id).join(format!("v{version}"));
+        let mode = self.db.get_job(job_id).ok().flatten().map(|j| j.engine_mode).unwrap_or_else(|| "live".into());
+        let dir = self.paths.job_dir_for_mode(job_id, &mode).join(&art.id).join(format!("v{version}"));
         std::fs::create_dir_all(&dir)?;
         let filename = sanitize_filename(
             p.path.file_name().and_then(|s| s.to_str()).unwrap_or(&p.name),
@@ -581,7 +608,7 @@ impl Engine {
         self.db.create_checkpoint(&checkpoint)?;
         self.log(Some(&job.id), Some(&stage.stage_id), "info", "stage_started", &format!("Stage '{}' started (attempt {})", stage_id.label(), attempt), json!({"attempt": attempt, "input_hash": input_hash}));
 
-        let temp_dir = self.paths.job_tmp_dir(&job.id).join(format!("{}-{}", stage.stage_id, attempt));
+        let temp_dir = self.job_tmp_dir(job).join(format!("{}-{}", stage.stage_id, attempt));
         if temp_dir.exists() {
             let _ = std::fs::remove_dir_all(&temp_dir);
         }
@@ -838,7 +865,7 @@ impl Engine {
             "created_at": now,
             "note": "Automatically approved by the configured approval profile. Final publishing approval is never automatic."
         });
-        let path = self.paths.job_tmp_dir(&job.id).join(format!("{}-{}-approval.json", stage_id.id(), checkpoint_id));
+        let path = self.job_tmp_dir(job).join(format!("{}-{}-approval.json", stage_id.id(), checkpoint_id));
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(&path, serde_json::to_string_pretty(&approval_doc)?)?;
         let (ver, _) = self.store_artifact(
@@ -918,8 +945,8 @@ impl Engine {
         }
         let settings = self.settings();
         let default_profile = settings.get("approval.default_profile").cloned().unwrap_or_else(|| "balanced".into());
-        let mut profile = req.approval_profile.clone().unwrap_or(default_profile);
-        if ApprovalProfile::parse(&profile).is_none() {
+        let mut approval_profile = req.approval_profile.clone().unwrap_or(default_profile);
+        if ApprovalProfile::parse(&approval_profile).is_none() {
             return Err(StudioError::validation("approval_profile must be strict, balanced, or autonomous"));
         }
         let mode = req.engine_mode.clone().unwrap_or_else(|| settings.get("engine.mode").cloned().unwrap_or_else(|| "live".into()));
@@ -935,7 +962,7 @@ impl Engine {
             || studio_integrations::system::detect_sensitive(&topic, &req.description, &keywords);
         if sensitive {
             // Sensitive topics always run under Strict review rules.
-            profile = "strict".into();
+            approval_profile = "strict".into();
         }
         let personas = self.db.list_personas()?;
         let persona = match &req.voice_persona_id {
@@ -951,6 +978,26 @@ impl Engine {
                 .cloned()
                 .ok_or_else(|| StudioError::validation("No voice persona exists; create one first"))?,
         };
+        let mut voice_profile = persona.profile();
+        if voice_profile.model.trim().is_empty() {
+            voice_profile.model = settings.get("qwen.model").cloned().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign".into());
+        }
+        if voice_profile.model_revision.trim().is_empty() {
+            voice_profile.model_revision = studio_integrations::qwen::local_model_revision(&voice_profile.model).unwrap_or_default();
+        }
+        let mut pinned_persona = persona.clone();
+        if pinned_persona.approved_at.is_none() || pinned_persona.approved_by.is_none() {
+            let now_approval = now_rfc3339();
+            pinned_persona.approved_at = Some(now_approval.clone());
+            pinned_persona.approved_by = Some("local-user".into());
+            pinned_persona.model_revision = voice_profile.model_revision.clone();
+            pinned_persona.speed = voice_profile.speed;
+            pinned_persona.updated_at = now_approval.clone();
+            voice_profile.approved_at = pinned_persona.approved_at.clone();
+            voice_profile.approved_by = pinned_persona.approved_by.clone();
+            let _ = self.db.update_persona(&pinned_persona);
+            self.log(None, None, "info", "voice_profile_pinned", &format!("Voice profile '{}' pinned and approved for production {}", voice_profile.persona_name, voice_profile.model), json!({"persona_id": voice_profile.persona_id, "model": voice_profile.model, "model_revision": voice_profile.model_revision, "approved_by": voice_profile.approved_by}));
+        }
         // Live productions must use an explicitly chosen OpenCode model. Never fall back to
         // OpenCode's own default model silently.
         let selected_live_model = if mode == "live" {
@@ -1015,14 +1062,25 @@ impl Engine {
             });
         }
         let categories = if req.categories.is_empty() { vec!["general".to_string()] } else { req.categories.clone() };
-        let snapshot = json!({
-            "opencode.model": selected_live_model.clone().or_else(|| settings.get("opencode.model").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())),
-            "qwen.model": settings.get("qwen.model"),
-            "hyperframes.quality": settings.get("hyperframes.quality"),
-            "hyperframes.fps": settings.get("hyperframes.fps"),
-            "youtube.visibility": settings.get("youtube.visibility"),
-            "approval.default_profile": settings.get("approval.default_profile"),
-        });
+        // Pin the complete effective configuration plus the approved voice voice_profile at job
+        // creation. Stages resolve settings from this snapshot so later global settings changes
+        // never silently alter an in-flight production, and simulated runs carry no live config.
+        let mut snap_map = serde_json::Map::new();
+        for (k, v) in &settings {
+            if k == "api-token" {
+                continue;
+            }
+            snap_map.insert(k.clone(), json!(v));
+        }
+        snap_map.insert("engine.mode".into(), json!(mode));
+        snap_map.insert(
+            "opencode.model".into(),
+            json!(selected_live_model.clone().or_else(|| settings.get("opencode.model").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))),
+        );
+        snap_map.insert("qwen.model".into(), json!(voice_profile.model));
+        snap_map.insert("voice_profile".into(), serde_json::to_value(&voice_profile)?);
+        snap_map.insert("test_run".into(), json!(mode == "simulated"));
+        let snapshot = Value::Object(snap_map);
         let job = Job {
             id: id.clone(),
             topic: topic.clone(),
@@ -1030,7 +1088,7 @@ impl Engine {
             categories,
             source_urls: req.source_urls.clone(),
             asset_urls: req.asset_urls.clone(),
-            approval_profile: profile.clone(),
+            approval_profile: approval_profile.clone(),
             sensitive,
             engine_mode: mode.clone(),
             resolution,
@@ -1055,8 +1113,9 @@ impl Engine {
         };
         self.db.create_job(&job, &stages)?;
         self.log(Some(&id), Some("job_creation"), "info", "job_created", &format!("Job created: {topic}"), json!({
-            "profile": profile, "sensitive": sensitive, "engine_mode": mode, "voice_persona": persona.name,
-            "source_urls": req.source_urls.len(), "asset_urls": req.asset_urls.len(), "resolution": job.resolution
+            "voice_profile": voice_profile, "sensitive": sensitive, "engine_mode": mode, "voice_persona": persona.name,
+            "source_urls": req.source_urls.len(), "asset_urls": req.asset_urls.len(), "resolution": job.resolution,
+            "test_run": mode == "simulated"
         }));
         if sensitive {
             self.log(Some(&id), None, "warn", "sensitive_topic_detected", "Sensitive topic detected: Strict approval rules enforced for all reviews", json!({}));
@@ -1067,6 +1126,7 @@ impl Engine {
 
     // ---------------- approvals ----------------
     pub async fn approve_stage(self: &Arc<Self>, job_id: &str, stage_id_str: &str, actor: &str, feedback: Option<String>) -> StudioResult<Job> {
+        let _guard = self.action_lock.lock().await;
         let mut job = self.db.require_job(job_id)?;
         if job.archived {
             return Err(StudioError::validation("Archived jobs cannot be approved; restore the job first"));
@@ -1118,7 +1178,7 @@ impl Engine {
             "created_at": now,
             "note": if stage_id == StageId::FinalPublishingApproval { "Explicit human approval bound to the exact video, metadata and thumbnail versions." } else { "Human review approval bound to exact artifact versions." }
         });
-        let path = self.paths.job_tmp_dir(job_id).join(format!("{}-{}-approval.json", stage_id.id(), checkpoint_id));
+        let path = self.paths.job_tmp_dir_for_mode(job_id, &job.engine_mode).join(format!("{}-{}-approval.json", stage_id.id(), checkpoint_id));
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(&path, serde_json::to_string_pretty(&doc)?)?;
         let (ver, _) = self.store_artifact(
@@ -1194,6 +1254,7 @@ impl Engine {
     }
 
     pub async fn request_changes(self: &Arc<Self>, job_id: &str, stage_id_str: &str, actor: &str, feedback: &str) -> StudioResult<Job> {
+        let _guard = self.action_lock.lock().await;
         let feedback = feedback.trim();
         if feedback.is_empty() {
             return Err(StudioError::validation("Feedback is required when requesting changes"));
@@ -1201,13 +1262,16 @@ impl Engine {
         let mut job = self.db.require_job(job_id)?;
         let stage = self.db.get_stage(job_id, stage_id_str)?.ok_or_else(|| StudioError::not_found("stage"))?;
         let stage_id = StageId::parse(stage_id_str).ok_or_else(|| StudioError::validation("Unknown stage"))?;
-        if !stage_id.is_review() {
-            return Err(StudioError::validation("Request changes is only valid on review stages"));
+        if !(stage_id.is_review() || stage_id == StageId::FinalPublishingApproval) {
+            return Err(StudioError::validation("Request changes is only valid on review stages or the final publishing approval"));
         }
         if stage.state != StageState::AwaitingApproval.as_str() {
             return Err(StudioError::validation(format!("Stage is '{}', not awaiting approval", stage.state)));
         }
         let actor = if actor.trim().is_empty() { "local-user" } else { actor.trim() };
+        if actor.starts_with("system:") {
+            return Err(StudioError::validation("Human changes request must come from a human actor"));
+        }
         let target = stage_id.revision_target().unwrap_or(stage_id);
         let target_ord = target.ordinal();
         let now = now_rfc3339();
@@ -1263,6 +1327,7 @@ impl Engine {
     }
 
     pub async fn reject_stage(self: &Arc<Self>, job_id: &str, stage_id_str: &str, actor: &str, feedback: Option<String>) -> StudioResult<Job> {
+        let _guard = self.action_lock.lock().await;
         let mut job = self.db.require_job(job_id)?;
         let mut stage = self.db.get_stage(job_id, stage_id_str)?.ok_or_else(|| StudioError::not_found("stage"))?;
         let stage_id = StageId::parse(stage_id_str).ok_or_else(|| StudioError::validation("Unknown stage"))?;
@@ -1273,6 +1338,9 @@ impl Engine {
             return Err(StudioError::validation(format!("Stage is '{}', not awaiting approval", stage.state)));
         }
         let actor = if actor.trim().is_empty() { "local-user" } else { actor.trim() };
+        if actor.starts_with("system:") {
+            return Err(StudioError::validation("Human rejection must come from a human actor"));
+        }
         let now = now_rfc3339();
         let bound = collect_bound_items(&self.db, job_id, stage_id).unwrap_or_default();
         let first = bound.first().cloned().unwrap_or(Value::Null);
@@ -1526,7 +1594,7 @@ impl Engine {
             "completed_at": now,
         });
         let checkpoint_id = new_id("chk");
-        let path = self.paths.job_tmp_dir(job_id).join(format!("manual-edit-{checkpoint_id}.json"));
+        let path = self.paths.job_tmp_dir_for_mode(job_id, &job.engine_mode).join(format!("manual-edit-{checkpoint_id}.json"));
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(&path, serde_json::to_string_pretty(&doc)?)?;
         let (ver, _) = self.store_artifact(
@@ -1606,14 +1674,28 @@ impl Engine {
         let db = self.db.clone();
         let job_id = job.id.clone();
         let stage = stage_id.map(str::to_string);
-        let msg = format!("{}\n\nJob: {}  •  Stage: {}  •  Status: {}\nReply here with: approve {}, changes {} <feedback>, or status", message, short_id(&job.id), stage_id.unwrap_or("job"), job.status, short_id(&job.id), short_id(&job.id));
+        let stage_hint = stage_id.unwrap_or("job");
+        let msg = format!(
+            "{}\n\nJob: {}  •  Stage: {}  •  Status: {}{}\nReply with: STATUS, APPROVE {} {}, REJECT {} {}, or FEEDBACK {} {}: <notes>",
+            message,
+            short_id(&job.id),
+            stage_hint,
+            job.status,
+            if job.engine_mode == "simulated" { "  •  TEST RUN (simulated)" } else { "" },
+            short_id(&job.id),
+            stage_hint,
+            short_id(&job.id),
+            stage_hint,
+            short_id(&job.id),
+            stage_hint,
+        );
         tokio::spawn(async move {
             match hermes::send_message(&bin, &target, &msg).await {
                 Ok(_) => {
                     let _ = db.log_activity(Some(&job_id), stage.as_deref(), "info", "hermes_notified", "WhatsApp notification sent via Hermes", json!({"target": target}));
                 }
                 Err(e) => {
-                    let _ = db.log_activity(Some(&job_id), stage.as_deref(), "warn", "hermes_notify_failed", &format!("WhatsApp notification failed (workflow continues): {}", e.message), json!({"code": e.code}));
+                    let _ = db.log_activity(Some(&job_id), stage.as_deref(), "warn", "hermes_notify_failed", &format!("WhatsApp notification delivery failed; job state is unchanged and any pending approval remains paused in the studio until acted on: {}", e.message), json!({"code": e.code, "delivered": false, "workflow_state_unchanged": true}));
                 }
             }
         });

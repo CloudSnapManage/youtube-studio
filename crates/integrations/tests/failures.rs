@@ -162,7 +162,7 @@ async fn interrupted_download_resumes_from_partial_file() {
                 let total = data.len();
                 if idx == 0 {
                     // First attempt: advertise the full length, send only part of the body, then cut the connection.
-                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n");
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n");
                     let _ = stream.write_all(head.as_bytes()).await;
                     let _ = stream.write_all(&data[..cut]).await;
                     let _ = stream.flush().await;
@@ -172,7 +172,7 @@ async fn interrupted_download_resumes_from_partial_file() {
                     let start: usize = range.as_deref().and_then(|r| r.trim_end_matches('-').parse().ok()).unwrap_or(0);
                     let body = &data[start.min(total)..];
                     let head = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{total}\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{total}\r\nAccept-Ranges: bytes\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n",
                         body.len(),
                         start,
                         total - 1
@@ -185,7 +185,7 @@ async fn interrupted_download_resumes_from_partial_file() {
         }
     });
 
-    let url = format!("http://{addr}/video/sample.bin");
+    let url = format!("http://{addr}/video/sample.mp4");
     let now = now_rfc3339();
     let mut rec = DownloadRecord {
         id: new_id("dl"),
@@ -200,6 +200,10 @@ async fn interrupted_download_resumes_from_partial_file() {
         confirm_large: true,
         created_at: now.clone(),
         updated_at: now,
+        source: "user".into(),
+        metadata: serde_json::json!({}),
+        license: None,
+        license_status: None,
     };
     db.insert_download(&rec).unwrap();
 

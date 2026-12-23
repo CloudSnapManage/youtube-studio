@@ -1,6 +1,6 @@
 name: studio-whatsapp-bridge
-version: "0.1.0"
-description: "Forward allowlisted WhatsApp studio commands (status, approve, reject, changes) to the local YouTube Studio daemon and return its reply. Disabled until explicitly installed and enabled by the user."
+version: "0.2.0"
+description: "Forward deterministic WhatsApp studio commands (STATUS, APPROVE, REJECT, FEEDBACK) to the local YouTube Studio daemon and return its reply without invoking the Hermes LLM. Disabled until explicitly installed and enabled by the user."
 author: "YouTube Studio"
 provides_hooks:
   - post_gateway_admission

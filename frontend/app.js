@@ -27,6 +27,8 @@
     busy: false,
     settings: null,
     personas: null,
+    viewPane: null,
+    settingsAnchor: null,
   };
 
   function mediaUrl(path) {
@@ -58,7 +60,21 @@
   function h(s) {
     return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
-  function el(id) { return document.getElementById(id); }
+  function el(id) {
+    // View renderers write into a detached pane before it is mounted, so always search the
+    // current pane first (connected or not), then fall back to the document (nav/modal/toasts).
+    const pane = state.viewPane;
+    if (pane) {
+      const found = pane.querySelector('#' + id);
+      if (found) return found;
+    }
+    return document.getElementById(id);
+  }
+  function all(selector) {
+    const pane = state.viewPane;
+    if (pane) return Array.from(pane.querySelectorAll(selector));
+    return Array.from(document.querySelectorAll(selector));
+  }
   function fmtTime(iso) {
     if (!iso) return '—';
     const d = new Date(iso);
@@ -102,13 +118,42 @@
     if (e && e.guidance) msg += ' — ' + e.guidance;
     toast(msg, 'error');
   }
+  let modalPrevFocus = null;
+  let modalKeyHandler = null;
   function openModal(html, wide) {
-    const root = el('modal-root');
-    root.innerHTML = '<div class="modal-backdrop" id="modal-backdrop"><div class="modal ' + (wide ? 'wide' : '') + '">' + html + '</div></div>';
-    const bd = el('modal-backdrop');
+    const root = document.getElementById('modal-root');
+    modalPrevFocus = document.activeElement;
+    root.innerHTML = '<div class="modal-backdrop" id="modal-backdrop"><div class="modal ' + (wide ? 'wide' : '') + '" role="dialog" aria-modal="true" tabindex="-1">' + html + '</div></div>';
+    const bd = document.getElementById('modal-backdrop');
+    const modal = bd.querySelector('.modal');
     bd.addEventListener('mousedown', (ev) => { if (ev.target === bd) closeModal(); });
+    const focusables = () => Array.from(modal.querySelectorAll('a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')).filter(n => n.getClientRects().length > 0);
+    const first = focusables()[0];
+    (first || modal).focus();
+    modalKeyHandler = (ev) => {
+      if (ev.key === 'Escape') { ev.preventDefault(); closeModal(); return; }
+      if (ev.key !== 'Tab') return;
+      const list = focusables();
+      if (!list.length) { ev.preventDefault(); modal.focus(); return; }
+      const firstEl = list[0];
+      const lastEl = list[list.length - 1];
+      const active = document.activeElement;
+      if (ev.shiftKey) {
+        if (active === firstEl || !modal.contains(active)) { ev.preventDefault(); lastEl.focus(); }
+      } else if (active === lastEl || !modal.contains(active)) {
+        ev.preventDefault(); firstEl.focus();
+      }
+    };
+    document.addEventListener('keydown', modalKeyHandler, true);
   }
-  function closeModal() { el('modal-root').innerHTML = ''; }
+  function closeModal() {
+    if (modalKeyHandler) { document.removeEventListener('keydown', modalKeyHandler, true); modalKeyHandler = null; }
+    const root = document.getElementById('modal-root');
+    if (root) root.innerHTML = '';
+    const prev = modalPrevFocus;
+    modalPrevFocus = null;
+    if (prev && document.contains(prev) && typeof prev.focus === 'function') { try { prev.focus(); } catch (e) {} }
+  }
   window.closeModal = closeModal;
 
   // ---------------- navigation ----------------
@@ -117,9 +162,9 @@
     job: ['Production Workspace', '24-stage checkpointed pipeline with reviews and artifacts'],
     activity: ['Activity', 'Audit trail of workflow events, approvals and delivery'],
     assets: ['Asset Library', 'Managed storage with provenance, checksums and license tracking'],
-    personas: ['Voice Personas', 'Qwen3-TTS VoiceDesign personas (text, language, instruct only)'],
+    personas: ['Voice Personas', 'Pinned Qwen3-TTS voice profiles with approval, model revision and sample preview'],
     scheduler: ['Scheduler', 'Persisted cron/interval schedules with missed-run recovery'],
-    settings: ['Settings', 'Engine, integrations and approval policy configuration'],
+    settings: ['Settings', 'Engine, integrations, voice and approval policy configuration'],
     diagnostics: ['Diagnostics', 'Dependency checks, paths, resources and connection tests'],
   };
 
@@ -134,6 +179,9 @@
     const hash = location.hash.replace(/^#\/?/, '');
     const parts = hash.split('/').filter(Boolean);
     let view = parts[0] || 'dashboard';
+    if (view === 'configuration') view = 'settings';
+    if (view === 'tools') view = 'diagnostics';
+    state.settingsAnchor = null;
     if (view === 'job' && parts[1]) {
       if (state.jobId !== parts[1]) {
         state.job = null;
@@ -144,6 +192,7 @@
       state.jobId = parts[1];
     } else if (TITLES[view]) {
       state.view = view;
+      if (view === 'settings' && parts[1]) state.settingsAnchor = decodeURIComponent(parts[1]);
     } else {
       state.view = 'dashboard';
     }
@@ -168,26 +217,37 @@
   }
 
   async function render() {
-    const view = el('view');
+    const host = document.getElementById('view');
     const seq = state.renderSeq = (state.renderSeq || 0) + 1;
     const isCurrent = () => seq === state.renderSeq;
+    // Each render owns a detached pane until it completes. A stale async renderer writes only to
+    // its discarded pane and can never overwrite the currently displayed view or bind to its DOM.
+    const pane = document.createElement('div');
+    pane.className = 'view-pane';
+    state.viewPane = pane;
     try {
-      if (state.view === 'dashboard') await renderDashboard(view);
-      else if (state.view === 'job') await renderJob(view);
-      else if (state.view === 'activity') await renderActivity(view);
-      else if (state.view === 'assets') await renderAssets(view);
-      else if (state.view === 'personas') await renderPersonas(view);
-      else if (state.view === 'scheduler') await renderScheduler(view);
-      else if (state.view === 'settings') await renderSettings(view);
-      else if (state.view === 'diagnostics') await renderDiagnostics(view);
-      // A slower earlier view must never leave its content in place after navigation.
-      if (!isCurrent()) { render(); return; }
-    } catch (e) {
-      if (e && e.code === 'unauthorized') {
-        view.innerHTML = '<div class="banner bad"><strong>Not authenticated.</strong> Open the studio using the tokenized URL from the desktop app or <span class="mono">studio-daemon open</span>.</div>';
-      } else {
-        view.innerHTML = '<div class="banner bad"><strong>Could not load this view.</strong><br>' + h(e && e.message ? e.message : e) + '</div>';
+      if (state.view === 'dashboard') await renderDashboard(pane);
+      else if (state.view === 'job') await renderJob(pane);
+      else if (state.view === 'activity') await renderActivity(pane);
+      else if (state.view === 'assets') await renderAssets(pane);
+      else if (state.view === 'personas') await renderPersonas(pane);
+      else if (state.view === 'scheduler') await renderScheduler(pane);
+      else if (state.view === 'settings') await renderSettings(pane);
+      else if (state.view === 'diagnostics') await renderDiagnostics(pane);
+      if (!isCurrent()) return;
+      host.replaceChildren(pane);
+      // Scroll settings deep links only after the pane is mounted (scrollIntoView is a no-op on
+      // detached nodes).
+      if (state.view === 'settings' && state.settingsAnchor) {
+        const target = pane.querySelector('#set-' + state.settingsAnchor.replace(/[^a-zA-Z0-9_-]/g, ''));
+        if (target) requestAnimationFrame(() => { try { target.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { target.scrollIntoView(); } });
       }
+    } catch (e) {
+      if (!isCurrent()) return;
+      pane.innerHTML = (e && e.code === 'unauthorized')
+        ? '<div class="banner bad"><strong>Not authenticated.</strong> Open the studio using the tokenized URL from the desktop app or <span class="mono">studio-daemon open</span>.</div>'
+        : '<div class="banner bad"><strong>Could not load this view.</strong><br>' + h(e && e.message ? e.message : e) + '</div>';
+      host.replaceChildren(pane);
     }
   }
 
@@ -222,7 +282,7 @@
     const doneJobs = jobs.filter(j => ['completed', 'cancelled'].includes(j.status));
     const jobCard = (j) => '<a class="job-card" href="#/job/' + h(j.id) + '">' +
       '<div class="job-card-top"><div><div class="job-title">' + h(j.title) + '</div>' +
-      '<div class="job-meta"><span>' + h(j.short_id) + '</span><span>' + h(j.approval_profile) + '</span><span>' + h(j.engine_mode) + '</span>' + (j.engine_mode === 'live' ? '<span title="OpenCode model pinned at job creation">' + h(j.model ? 'AI ' + j.model : 'AI model unset') + '</span>' : '') + '<span>' + h(j.resolution) + '</span>' + (j.sensitive ? '<span>sensitive → strict</span>' : '') + '</div></div>' +
+      '<div class="job-meta"><span>' + h(j.short_id) + '</span><span>' + h(j.approval_profile) + '</span><span>' + (j.engine_mode === 'simulated' ? '<span class="chip test-run">test run</span>' : '<span>' + h(j.engine_mode) + '</span>') + '</span>' + (j.engine_mode === 'live' ? '<span title="OpenCode model pinned at job creation">' + h(j.model ? 'AI ' + j.model : 'AI model unset') + '</span>' : '') + '<span>' + h(j.resolution) + '</span>' + (j.sensitive ? '<span>sensitive → strict</span>' : '') + '</div></div>' +
       chip(j.status) + '</div>' +
       '<div class="progress"><span style="width:' + Math.round((j.progress || 0) * 100) + '%"></span></div>' +
       '<div class="job-card-foot"><span>' + h(j.stages_done) + '/' + h(j.stages_total) + ' stages · ' + h(statusLabel(j.waiting_stage || j.current_stage || 'done')) + '</span><span>' + h(fmtTime(j.updated_at)) + '</span></div></a>';
@@ -277,13 +337,13 @@
         '<div class="field"><label>Approval profile</label><select class="input" id="nj-profile">' +
           ['balanced', 'strict', 'autonomous'].map(p => '<option value="' + p + '"' + (p === defaultProfile ? ' selected' : '') + '>' + p + (p === 'balanced' ? ' — key reviews human' : p === 'strict' ? ' — every review human' : ' — routine reviews auto') + '</option>').join('') + '</select><div class="hint">Sensitive topics are automatically escalated to Strict.</div></div>' +
         '<div class="field"><label>Engine mode</label><select class="input" id="nj-mode">' +
-          '<option value="live"' + (defaultMode === 'live' ? ' selected' : '') + '>live — OpenCode, Qwen3-TTS, Hyperframes</option><option value="simulated"' + (defaultMode === 'simulated' ? ' selected' : '') + '>simulated — deterministic local test pipeline</option></select><div class="hint">Simulated never contacts AI/YouTube; it exercises checkpoints, reviews and recovery.</div></div>' +
+          '<option value="live"' + (defaultMode === 'live' ? ' selected' : '') + '>live — OpenCode, Qwen3-TTS, Hyperframes</option><option value="simulated"' + (defaultMode === 'simulated' ? ' selected' : '') + '>simulated — deterministic local test pipeline</option></select><div class="hint">Simulated runs are isolated test runs (separate artifacts/projects under test-runs) and never contact AI/YouTube.</div></div>' +
         '<div class="field span-2"><label>OpenCode studio model</label><div class="banner ' + (modelAllowed ? 'ok' : 'warn') + '" id="nj-model-note" style="padding:9px 12px">' + modelNoteHtml(defaultMode) + '</div></div>' +
         '<div class="field"><label>Voice persona</label><select class="input" id="nj-persona">' + (personaOptions || '<option value="">(no personas)</option>') + '</select></div>' +
         '<div class="field"><label>Resolution</label><select class="input" id="nj-res"><option value="landscape">landscape — 1920×1080</option><option value="portrait">portrait — 1080×1920</option><option value="square">square — 1080×1080</option></select></div>' +
         '<div class="field"><label>Categories</label><input class="input" id="nj-cats" placeholder="science, technology" /></div>' +
         '<div class="field"><label>Source URLs (one per line)</label><textarea class="input" id="nj-sources" placeholder="https://…"></textarea><div class="hint">Research claims can only be confirmed when they cite one of these fetched sources.</div></div>' +
-        '<div class="field span-2"><label>Asset URLs (one per line)</label><textarea class="input" id="nj-assets" placeholder="https://… (images, video, b-roll)"></textarea><div class="hint">Downloads larger than the configured threshold need explicit confirmation in the Asset Library.</div></div>' +
+        '<div class="field span-2"><label>Asset URLs (one per line) — optional</label><textarea class="input" id="nj-assets" placeholder="https://… (direct image/video/audio URLs or webpages containing media)"></textarea><div class="hint">Leave empty and the studio will automatically discover openly licensed assets after script approval. Explicit URLs are inspected (webpages are scanned for media) and downloaded with creator/license attribution. Downloads larger than the configured threshold need explicit confirmation in the Asset Library.</div></div>' +
         '<div class="field span-2"><label class="checkbox-row"><input type="checkbox" id="nj-sensitive" /> Mark as sensitive (forces Strict approvals on every review)</label></div>' +
       '</div>' +
       '<div class="modal-foot"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn primary" id="nj-submit">Create &amp; Start</button></div>'
@@ -354,10 +414,10 @@
     let data;
     try { data = await api('/api/jobs/' + state.jobId); }
     catch (e) {
-      if (e && e.code === 'not_found') { el('view').innerHTML = '<div class="banner bad">Production not found. <a class="link" href="#/dashboard">Back to dashboard</a></div>'; stopPolling(); return; }
+      if (e && e.code === 'not_found') { (state.viewPane || document.getElementById('view')).innerHTML = '<div class="banner bad">Production not found. <a class="link" href="#/dashboard">Back to dashboard</a></div>'; stopPolling(); return; }
       throw e;
     }
-    const view = el('view');
+    const view = state.viewPane || document.getElementById('view');
     const fingerprint = JSON.stringify(data);
     state.job = data;
     if (!state.selectedStage) {
@@ -375,7 +435,7 @@
   }
 
   function paintJob(data) {
-    const view = el('view');
+    const view = state.viewPane || document.getElementById('view');
     // Snapshot media playback + unsaved review feedback so a data refresh keeps them intact.
     const mediaState = {};
     view.querySelectorAll('video[data-media-key], audio[data-media-key]').forEach(m => {
@@ -492,7 +552,7 @@
       '<div class="job-header"><div class="row spread" style="align-items:flex-start"><div style="min-width:0"><h2>' + h(job.display_title || job.title || job.topic) + '</h2>' +
         '<div class="muted" style="font-size:12.5px">' + h(job.topic) + '</div>' +
         '<div class="chips">' + chip(job.status) + '<span class="chip accent">' + h(job.approval_profile) + '</span>' + (job.sensitive ? '<span class="chip warn">sensitive → strict</span>' : '') +
-          '<span class="chip">' + h(job.engine_mode) + '</span>' +
+          (job.engine_mode === 'simulated' ? '<span class="chip test-run">test run · simulated</span>' : '<span class="chip">' + h(job.engine_mode) + '</span>') +
           (jobModel ? '<span class="chip" title="OpenCode model pinned at job creation">AI ' + h(jobModel) + '</span>' : (job.engine_mode === 'live' ? '<span class="chip warn" title="No OpenCode model pinned; configure one in Settings">AI model unset</span>' : '')) +
           '<span class="chip">' + h(job.resolution) + '</span><span class="chip">' + h(job.voice_persona_name) + ' · ' + h(job.voice_language) + '</span><span class="chip">' + h(data.short_id) + '</span>' +
           (job.youtube_video_id ? '<span class="chip accent">YouTube ' + h(job.youtube_video_id) + '</span>' : '') + '</div></div>' +
@@ -507,6 +567,7 @@
           (job.archived ? '<button class="btn small primary" onclick="jobAct(\'restore\')">Restore from archive</button>' : '') +
           '<span style="flex:1"></span><span class="muted tiny">Created ' + h(fmtTime(job.created_at)) + ' · Updated ' + h(fmtTime(job.updated_at)) + '</span>' +
         '</div></div>' +
+      (job.engine_mode === 'simulated' ? '<div class="banner test-run-banner" style="margin-top:14px"><strong>TEST RUN (simulated).</strong> This job is isolated under <span class="mono">artifacts/test-runs</span>, <span class="mono">projects/test-runs</span> and <span class="mono">tmp/jobs/test-runs</span>. No AI models, external APIs or YouTube publishing are called; approvals here never touch production data.</div>' : '') +
       '<div class="job-layout">' +
         '<div class="card pad-sm" style="max-height:calc(100vh - 260px);overflow-y:auto"><div class="card-title"><span>Pipeline · 24 stages</span><span class="muted" style="letter-spacing:0;text-transform:none;font-weight:500">click a stage</span></div><div class="pipeline" id="pipeline">' + pipelineHtml + '</div></div>' +
         '<div class="detail-panel">' + detailHtml +
@@ -541,7 +602,7 @@
       try { feedbackAfter.setSelectionRange(selStart, selEnd); } catch (e) {}
     }
 
-    document.querySelectorAll('#pipeline .stage-item').forEach(node => {
+    all('#pipeline .stage-item').forEach(node => {
       node.addEventListener('click', () => { state.selectedStage = node.dataset.stage; paintJob(state.job); });
     });
   }
@@ -617,7 +678,7 @@
       [['', 'All'], ['info', 'Info'], ['warn', 'Warnings'], ['error', 'Errors']].map(([v, l]) => '<button data-level="' + v + '" class="' + (level === v ? 'active' : '') + '">' + l + '</button>').join('') +
       '</div><span class="muted tiny">' + (data.activity || []).length + ' events · audit log persisted in SQLite</span></div>' +
       '<div class="card">' + renderActivityRows(data.activity || []) + '</div>';
-    document.querySelectorAll('#level-toggle button').forEach(b => b.addEventListener('click', () => { state.activityLevel = b.dataset.level; render(); }));
+    all('#level-toggle button').forEach(b => b.addEventListener('click', () => { state.activityLevel = b.dataset.level; render(); }));
   }
 
   // ---------------- assets ----------------
@@ -630,7 +691,9 @@
       let actions = '';
       if (d.status === 'needs_confirmation') actions = '<button class="btn small warn" onclick="confirmDownload(\'' + h(d.id) + '\')">Confirm large download</button>';
       else if (d.status === 'failed') actions = '<button class="btn small" onclick="confirmDownload(\'' + h(d.id) + '\')">Retry</button>';
-      return '<tr><td style="max-width:280px;word-break:break-all"><div class="mono" style="font-size:11.5px">' + h(d.url) + '</div>' + (d.error ? '<div class="muted tiny" style="margin-top:4px;color:var(--amber)">' + h(d.error) + '</div>' : '') + '</td>' +
+      const dmeta = d.metadata || {};
+      const dattrib = [d.source && d.source !== 'user' ? 'via ' + d.source : null, d.license ? 'license: ' + d.license + (d.license_status ? ' (' + d.license_status + ')' : '') : null, dmeta.creator ? 'by ' + dmeta.creator : null, dmeta.publisher ? 'publisher: ' + dmeta.publisher : null].filter(Boolean).join(' · ');
+      return '<tr><td style="max-width:300px;word-break:break-all"><div class="mono" style="font-size:11.5px">' + h(d.url) + '</div>' + (dattrib ? '<div class="muted tiny" style="margin-top:4px">' + h(dattrib) + '</div>' : '') + (d.error ? '<div class="muted tiny" style="margin-top:4px;color:var(--amber)">' + h(d.error) + '</div>' : '') + '</td>' +
         '<td>' + chip(d.status === 'completed' ? 'completed' : d.status === 'failed' ? 'failed' : d.status === 'needs_confirmation' ? 'waiting_approval' : 'running', statusLabel(d.status)) + '</td>' +
         '<td style="min-width:130px"><div class="progress thin"><span style="width:' + pct + '%"></span></div><div class="muted tiny" style="margin-top:3px">' + pct + '% · ' + fmtBytes(d.bytes_downloaded) + (d.total_bytes ? ' / ' + fmtBytes(d.total_bytes) : '') + '</div></td>' +
         '<td>' + actions + '</td></tr>';
@@ -652,6 +715,19 @@
         '<div class="mono muted" style="font-size:10.5px">sha256 ' + h(a.checksum.slice(0, 20)) + '…</div>' +
         '<div class="row" style="gap:5px"><span class="chip ' + licCls + '">license: ' + h(a.license) + ' (' + h(a.license_status) + ')</span></div>' +
         '<div class="row" style="gap:5px">' + (a.tags.length ? a.tags.map(t => '<span class="tag">' + h(t) + '</span>').join('') : '<span class="muted tiny">no tags</span>') + '</div>' +
+        (() => {
+          const pv = a.provenance || {};
+          const lines = [];
+          if (pv.creator) lines.push('<strong>Creator:</strong> ' + h(pv.creator));
+          if (pv.publisher) lines.push('<strong>Publisher:</strong> ' + h(pv.publisher));
+          if (pv.title) lines.push('<strong>Title:</strong> ' + h(pv.title));
+          if (pv.attribution) lines.push('<strong>Attribution:</strong> ' + h(pv.attribution));
+          if (pv.license_url) lines.push('<strong>License URL:</strong> ' + h(pv.license_url));
+          if (pv.page_url || pv.landing_url) lines.push('<strong>Page:</strong> ' + h(pv.page_url || pv.landing_url));
+          if (pv.retrieved_at) lines.push('<strong>Retrieved:</strong> ' + h(fmtTime(pv.retrieved_at)));
+          if (pv.provider || pv.provider_source) lines.push('<strong>Provider:</strong> ' + h(pv.provider || pv.provider_source));
+          return lines.length ? '<div class="asset-attrib">' + lines.join('<br>') + '</div>' : '';
+        })() +
         (a.source_url ? '<div class="muted tiny" style="word-break:break-all">source: ' + h(a.source_url) + '</div>' : '') +
         '<div class="row" style="margin-top:4px"><button class="btn tiny-btn" onclick="editAsset(\'' + h(a.id) + '\')">Edit tags / license</button><button class="btn tiny-btn danger" onclick="deleteAsset(\'' + h(a.id) + '\')">Delete</button></div>' +
         '</div></div>';
@@ -678,7 +754,7 @@
         render();
       } catch (e) { toastErr(e); btn.disabled = false; }
     });
-    if (downloads.some(d => ['queued', 'downloading'].includes(d.status))) setTimeout(() => { if (state.view === 'assets' && !document.hidden) renderAssets(el('view')); }, 1500);
+    if (downloads.some(d => ['queued', 'downloading'].includes(d.status))) setTimeout(() => { const host = document.getElementById('view'); if (state.view === 'assets' && !document.hidden && host && !isEditingInside(host)) render(); }, 1500);
   }
 
   window.confirmDownload = async function (id) {
@@ -714,43 +790,79 @@
   // ---------------- personas ----------------
   async function renderPersonas(view) {
     const data = await api('/api/personas');
+    const s = state.settings || {};
     state.personas = data.personas || [];
+    const fallbackModel = (s['qwen.model'] || 'Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign').trim();
     const cards = state.personas.map(p => {
       const sampleUrl = mediaUrl('/api/personas/' + p.id + '/sample.wav') + '&t=' + encodeURIComponent(p.sample_updated_at || '');
+      const model = (p.model || fallbackModel || '').trim();
+      const rev = (p.model_revision || '').trim();
+      const approved = !!p.approved_at;
       return '<div class="persona-card ' + (p.is_default ? 'default' : '') + '">' +
-        '<div class="row spread"><div class="persona-name">' + h(p.name) + '</div><div class="row" style="gap:5px">' + (p.is_default ? '<span class="chip accent">default</span>' : '') + '<span class="chip">' + h(p.language) + '</span></div></div>' +
+        '<div class="row spread"><div class="persona-name">' + h(p.name) + '</div><div class="row" style="gap:5px">' + (p.is_default ? '<span class="chip accent">default</span>' : '') + '<span class="chip">' + h(p.language) + '</span>' + (approved ? '<span class="chip completed" title="Approved ' + h(p.approved_by || '') + ' at ' + h(p.approved_at) + '">approved voice profile</span>' : '<span class="chip warn">not yet approved</span>') + '</div></div>' +
         (p.description ? '<div class="muted" style="font-size:12.5px">' + h(p.description) + '</div>' : '') +
         '<div class="persona-instruct"><span class="muted tiny" style="display:block;margin-bottom:4px;text-transform:uppercase;letter-spacing:.1em;font-weight:700">VoiceDesign instruct</span>' + h(p.instruct) + '</div>' +
-        '<div class="muted tiny">Qwen3-TTS VoiceDesign · parameters: text, language, instruct · no cloud fallback</div>' +
+        '<div class="profile-grid">' +
+          '<div><span>Provider</span>' + h(p.provider || 'qwen_tts') + '</div>' +
+          '<div><span>Model</span><span class="mono" style="display:inline;color:var(--ink)">' + h(model || '—') + '</span></div>' +
+          '<div><span>Model revision</span><span class="mono" style="display:inline;color:var(--ink)">' + h(rev ? rev.slice(0, 16) + (rev.length > 16 ? '…' : '') : 'resolved at approval') + '</span></div>' +
+          '<div><span>Speaker identity</span>' + h(p.speaker_identity || 'designed') + '</div>' +
+          '<div><span>Dialect / accent</span>' + h(p.dialect_accent || 'from instruction') + '</div>' +
+          '<div><span>Speed · seed</span>' + h(Number(p.speed || 1).toFixed(2)) + '× · ' + h(p.seed == null ? 'auto' : p.seed) + '</div>' +
+          '<div><span>Reproducibility</span>' + h(p.reproducibility || 'deterministic_greedy') + '</div>' +
+          '<div><span>Approved</span>' + h(approved ? fmtTime(p.approved_at) + ' by ' + (p.approved_by || 'local-user') : 'not approved') + '</div>' +
+        '</div>' +
+        '<div class="muted tiny">Local Qwen3-TTS VoiceDesign · no cloud fallback · jobs pin this exact profile so later edits never silently change an existing production.</div>' +
         (p.has_sample ? '<div><div class="muted tiny" style="margin-bottom:4px">Sample · ' + h(fmtTime(p.sample_updated_at)) + '</div><audio controls preload="none" style="width:100%" src="' + h(sampleUrl) + '"></audio>' + (p.sample_text ? '<div class="muted tiny" style="margin-top:4px">“' + h(p.sample_text.slice(0, 160)) + '”</div>' : '') + '</div>' : '<div class="banner">No sample yet — generate one to preview this voice before using it.</div>') +
         '<div class="row" style="margin-top:auto;padding-top:6px">' +
           '<button class="btn small primary" onclick="genSample(\'' + h(p.id) + '\')">◉ Generate sample</button>' +
+          (approved ? '<button class="btn small" onclick="approvePersona(\'' + h(p.id) + '\')">Re-approve</button>' : '<button class="btn small ok" onclick="approvePersona(\'' + h(p.id) + '\')">✓ Approve profile</button>') +
           '<button class="btn small" onclick="editPersona(\'' + h(p.id) + '\')">Edit</button>' +
           '<button class="btn small ghost" onclick="dupPersona(\'' + h(p.id) + '\')">Duplicate</button>' +
           (p.is_default ? '' : '<button class="btn small ghost" onclick="defaultPersona(\'' + h(p.id) + '\')">Set default</button>') +
           '<button class="btn small danger" onclick="delPersona(\'' + h(p.id) + '\')">Delete</button>' +
         '</div></div>';
     }).join('') || '<div class="empty"><strong>No personas</strong>Create a VoiceDesign persona to start producing.</div>';
-    view.innerHTML = '<div class="banner" style="margin-bottom:16px">Voice synthesis uses only the locally cached <span class="mono">Qwen3-TTS-12Hz-1.7B-VoiceDesign</span> model. Exposed parameters are limited to verified ones: <strong>text</strong>, <strong>language</strong>, <strong>instruct</strong>. Jobs snapshot their persona so later edits never silently change an existing production.</div>' +
+    view.innerHTML = '<div class="banner" style="margin-bottom:16px">Voice synthesis uses a <strong>pinned local Qwen3-TTS model</strong>. Each approved profile records provider, exact model ID + local revision, speaker identity, language, dialect/accent, speed, seed, supported parameters and reproducibility. Jobs snapshot the full profile so sample and narration always use the same voice; if the model or voice becomes unavailable the stage stops and reports it instead of silently switching.</div>' +
       '<div class="row spread" style="margin-bottom:14px"><div class="muted tiny">' + state.personas.length + ' personas</div><button class="btn primary" onclick="newPersona()">＋ New persona</button></div>' +
       '<div class="grid cols-2">' + cards + '</div>';
   }
 
   window.newPersona = function () { personaForm(null); };
   window.editPersona = function (id) { const p = (state.personas || []).find(x => x.id === id); if (p) personaForm(p); };
+  window.approvePersona = async function (id) {
+    try { await api('/api/personas/' + id + '/approve', { method: 'POST', body: JSON.stringify({ approved_by: 'local-user' }) }); toast('Voice profile approved and pinned', 'ok'); render(); }
+    catch (e) { toastErr(e); }
+  };
   function personaForm(p) {
-    openModal('<h3>' + (p ? 'Edit persona' : 'New voice persona') + '</h3><div class="sub">Describe the voice in natural language (VoiceDesign). Example: “A warm, calm female narrator in her 30s with a slight British accent and measured pacing.”</div>' +
+    const s = state.settings || {};
+    const fallbackModel = (s['qwen.model'] || 'Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign').trim();
+    openModal('<h3>' + (p ? 'Edit persona / voice profile' : 'New voice persona') + '</h3><div class="sub">Describe the voice in natural language (VoiceDesign) and pin the profile fields used for every segment.</div>' +
       '<div class="form-grid">' +
         '<div class="field"><label>Name</label><input class="input" id="pf-name" value="' + h(p ? p.name : '') + '" placeholder="e.g. Night Signal" /></div>' +
         '<div class="field"><label>Language</label><input class="input" id="pf-lang" value="' + h(p ? p.language : 'English') + '" placeholder="English" /></div>' +
         '<div class="field span-2"><label>VoiceDesign instruction</label><textarea class="input" id="pf-instruct" rows="4" placeholder="Describe age, gender, timbre, accent, pace and emotion">' + h(p ? p.instruct : '') + '</textarea></div>' +
         '<div class="field span-2"><label>Description (optional)</label><input class="input" id="pf-desc" value="' + h(p ? p.description : '') + '" /></div>' +
+        '<div class="field"><label>Model ID (pinned)</label><input class="input" id="pf-model" value="' + h(p && p.model ? p.model : fallbackModel) + '" /><div class="hint">Exact Hugging Face model ID in the local model cache. Changing it clears approval.</div></div>' +
+        '<div class="field"><label>Speaker identity</label><input class="input" id="pf-speaker" value="' + h(p && p.speaker_identity ? p.speaker_identity : 'designed') + '" /></div>' +
+        '<div class="field"><label>Dialect / accent</label><input class="input" id="pf-dialect" value="' + h(p && p.dialect_accent ? p.dialect_accent : '') + '" placeholder="e.g. neutral British English" /></div>' +
+        '<div class="field"><label>Speed (0.5–2.0)</label><input class="input" id="pf-speed" type="number" step="0.05" min="0.5" max="2" value="' + h(p && p.speed ? p.speed : 1.0) + '" /></div>' +
+        '<div class="field"><label>Seed (optional)</label><input class="input" id="pf-seed" type="number" value="' + h(p && p.seed != null ? p.seed : '') + '" placeholder="auto" /></div>' +
+        '<div class="field"><label>Reference audio path (optional clone config)</label><input class="input" id="pf-ref" value="' + h(p && p.reference_audio ? p.reference_audio : '') + '" placeholder="Only if a local clone model is installed" /></div>' +
         '<div class="field"><label>Tags (comma separated)</label><input class="input" id="pf-tags" value="' + h(p ? (p.tags || []).join(', ') : '') + '" /></div>' +
         '<div class="field"><label class="checkbox-row" style="margin-top:22px"><input type="checkbox" id="pf-default" ' + (p && p.is_default ? 'checked' : '') + ' /> Default persona for new jobs</label></div>' +
-      '</div><div class="modal-foot"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn primary" id="pf-save">' + (p ? 'Save changes' : 'Create persona') + '</button></div>');
+      '</div><div class="modal-foot"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn primary" id="pf-save">' + (p ? 'Save changes' : 'Create persona') + '</button></div>', true);
     el('pf-save').addEventListener('click', async () => {
-      const payload = { name: el('pf-name').value.trim(), language: el('pf-lang').value.trim() || 'English', instruct: el('pf-instruct').value.trim(), description: el('pf-desc').value.trim(), tags: el('pf-tags').value.split(',').map(s => s.trim()).filter(Boolean), is_default: el('pf-default').checked };
+      const payload = {
+        name: el('pf-name').value.trim(), language: el('pf-lang').value.trim() || 'English', instruct: el('pf-instruct').value.trim(),
+        description: el('pf-desc').value.trim(), tags: el('pf-tags').value.split(',').map(s => s.trim()).filter(Boolean), is_default: el('pf-default').checked,
+        model: el('pf-model').value.trim() || fallbackModel, speaker_identity: el('pf-speaker').value.trim(), dialect_accent: el('pf-dialect').value.trim(),
+        speed: Number(el('pf-speed').value || 1), seed: el('pf-seed').value.trim() === '' ? null : Number(el('pf-seed').value),
+        reference_audio: el('pf-ref').value.trim(),
+      };
       if (!payload.name || !payload.instruct) { toast('Name and voice instruction are required', 'error'); return; }
+      if (!(payload.speed >= 0.5 && payload.speed <= 2.0)) { toast('Speed must be between 0.5 and 2.0', 'error'); return; }
+      if (payload.seed != null && !Number.isInteger(payload.seed)) { toast('Seed must be a whole number or blank', 'error'); return; }
       try {
         if (p) await api('/api/personas/' + p.id, { method: 'PUT', body: JSON.stringify(payload) });
         else await api('/api/personas', { method: 'POST', body: JSON.stringify(payload) });
@@ -763,8 +875,8 @@
   window.delPersona = async function (id) { if (!confirm('Delete this persona and its cached sample?')) return; try { await api('/api/personas/' + id, { method: 'DELETE' }); toast('Persona deleted', 'ok'); render(); } catch (e) { toastErr(e); } };
   window.genSample = function (id) {
     const p = (state.personas || []).find(x => x.id === id);
-    openModal('<h3>Generate voice sample</h3><div class="sub">Runs the local Qwen3-TTS VoiceDesign worker on GPU. First load can take 10–40 seconds.</div>' +
-      '<div class="field"><label>Sample text</label><textarea class="input" id="gs-text" rows="3">' + h("Hello, I'm " + (p ? p.name : 'your narrator') + ". This is a preview of how I sound as your video narrator.") + '</textarea><div class="hint">Language: ' + h(p ? p.language : '') + ' · instruct: ' + h(p ? p.instruct.slice(0, 120) : '') + '…</div></div>' +
+    openModal('<h3>Generate voice sample</h3><div class="sub">Runs the pinned local Qwen3-TTS VoiceDesign worker on GPU. First load can take 10–40 seconds.</div>' +
+      '<div class="field"><label>Sample text</label><textarea class="input" id="gs-text" rows="3">' + h("Hello, I'm " + (p ? p.name : 'your narrator') + ". This is a preview of how I sound as your video narrator.") + '</textarea><div class="hint">Model: ' + h(p && p.model ? p.model : ((state.settings && state.settings['qwen.model']) || 'Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign')) + ' · Language: ' + h(p ? p.language : '') + ' · instruct: ' + h(p ? p.instruct.slice(0, 120) : '') + '…</div></div>' +
       '<div class="modal-foot"><button class="btn ghost" onclick="closeModal()">Cancel</button><button class="btn primary" id="gs-run">◉ Generate</button></div>');
     el('gs-run').addEventListener('click', async () => {
       const btn = el('gs-run'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Synthesizing…';
@@ -882,7 +994,7 @@
 
   function opencodeCardHtml(s) {
     const fields = OPENCODE_FIELDS.map(([key, label, type, options, hint]) => renderSettingsField(s, key, label, type, options, hint)).join('');
-    return '<div class="card" style="margin-bottom:16px"><div class="card-title"><span>OpenCode (AI research, script, metadata)</span><span class="chip" id="oc-active-chip">model required</span></div>' +
+    return '<div class="card" id="set-opencode" style="margin-bottom:16px"><div class="card-title"><span>OpenCode (AI research, script, metadata)</span><span class="chip" id="oc-active-chip">model required</span></div>' +
       '<div id="oc-model-box">' +
         '<div id="oc-model-status"></div>' +
         '<div class="field" style="margin-top:12px"><label>Active studio model <span class="muted mono" style="font-weight:400">opencode.model</span></label>' +
@@ -1021,21 +1133,35 @@
     let targets = [];
     try { targets = (await api('/api/hermes/targets')).targets || []; } catch (e) { /* optional */ }
     renderSettingsField._targets = targets;
+    const GROUP_IDS = {
+      'Engine': 'engine',
+      'Qwen3-TTS (local voice synthesis)': 'qwen',
+      'Hyperframes & FFmpeg': 'hyperframes',
+      'YouTube publishing': 'youtube',
+      'Hermes / WhatsApp': 'hermes',
+      'Storage & scheduler': 'storage',
+    };
     const groups = SETTING_FIELDS.map(([title, fields]) => {
       const body = fields.map(([key, label, type, options, hint]) => renderSettingsField(s, key, label, type, options, hint)).join('');
-      return '<div class="card" style="margin-bottom:16px"><div class="card-title">' + h(title) + '</div><div class="form-grid">' + body + '</div></div>';
+      const id = GROUP_IDS[title] || title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      return '<div class="card" id="set-' + h(id) + '" style="margin-bottom:16px"><div class="card-title">' + h(title) + '</div><div class="form-grid">' + body + '</div></div>';
     }).join('');
+    const navItems = [['opencode', 'OpenCode / AI'], ['engine', 'Engine & approvals'], ['qwen', 'Qwen3-TTS'], ['hyperframes', 'Hyperframes & FFmpeg'], ['youtube', 'YouTube'], ['hermes', 'Hermes / WhatsApp'], ['storage', 'Storage & scheduler']];
+    const settingsNav = '<div class="settings-nav" aria-label="Settings sections">' + navItems.map(([id, label]) => '<a href="#/settings/' + h(id) + '" data-settings-anchor="' + h(id) + '">' + h(label) + '</a>').join('') + '</div>';
     const yt = data.youtube_status || {};
     view.innerHTML = '<div class="row spread" style="margin-bottom:14px"><span class="muted tiny">Settings are stored in SQLite. Secrets (OAuth tokens, API token) live in 0600 files and are never returned by the API.</span><div class="row"><button class="btn" id="st-reload">Discard changes</button><button class="btn primary" id="st-save">Save settings</button></div></div>' +
+      settingsNav +
       '<div class="banner ' + (yt.connected ? 'ok' : 'warn') + '" style="margin-bottom:16px">YouTube OAuth: ' + (yt.connected ? 'connected' : 'not connected') + ' · client secret ' + (yt.client_secret_present ? 'present' : 'missing') + ' · <a class="link" href="#/diagnostics">manage in Diagnostics →</a></div>' +
       opencodeCardHtml(s) +
       (modelsError ? '<div class="banner warn" style="margin-bottom:16px">Could not list OpenCode models (' + h(modelsError) + '). The model picker shows only the currently saved values.</div>' : '') +
       groups;
     mountOpenCodeCard(s, models);
+    const activeAnchor = state.settingsAnchor || 'opencode';
+    all('[data-settings-anchor]').forEach(a => a.classList.toggle('active', a.dataset.settingsAnchor === activeAnchor));
     el('st-save').addEventListener('click', async () => {
       const btn = el('st-save'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Saving…';
       const payload = {};
-      document.querySelectorAll('[data-setting]').forEach(inp => {
+      all('[data-setting]').forEach(inp => {
         const key = inp.dataset.setting;
         const val = inp.value.trim();
         if (key === 'opencode.allowed_models') {
@@ -1082,8 +1208,17 @@
             '<dl class="kv"><dt>Client secret</dt><dd>' + (yt.client_secret_present ? 'present' : 'missing — set youtube.client_secret_path in Settings') + '</dd><dt>Refresh token</dt><dd>' + (yt.has_refresh_token ? 'stored' : 'none') + '</dd><dt>Token expires</dt><dd>' + (yt.expires_at ? new Date(yt.expires_at * 1000).toLocaleString() : '—') + '</dd><dt>Redirect URI</dt><dd class="mono">' + h(yt.redirect_uri) + '</dd></dl>' +
             '<div class="row" style="margin-top:12px">' + (yt.connected ? '<button class="btn small danger" id="yt-disconnect">Disconnect</button>' : '<button class="btn small primary" id="yt-connect" ' + (yt.client_secret_present ? '' : 'disabled') + '>Connect YouTube</button>') + '<span class="muted tiny">Tokens are stored in credentials/youtube_oauth.json with 0600 permissions.</span></div>' +
             '<div id="yt-flow" style="margin-top:10px"></div></div>' +
-          '<div class="card"><div class="card-title">Hermes / WhatsApp</div>' +
+          '<div class="card"><div class="card-title">Hermes / WhatsApp <span class="chip ' + (data.hermes_capabilities && data.hermes_capabilities.transport_send_supported ? 'accent' : 'warn') + '">' + h(data.hermes_capabilities && data.hermes_capabilities.installed ? 'transport only' : 'not detected') + '</span></div>' +
             '<div class="muted" style="font-size:12.5px;margin-bottom:8px">Targets discovered via <span class="mono">hermes send --list whatsapp</span>: ' + ((data.hermes_targets || []).length ? (data.hermes_targets || []).map(t => '<span class="tag">' + h(t) + '</span>').join(' ') : '<span class="muted">none</span>') + '</div>' +
+            (() => {
+              const hc = data.hermes_capabilities || {};
+              const lines = [
+                'CLI installed: ' + (hc.installed ? 'yes' + (hc.version ? ' (' + hc.version + ')' : '') : 'no'),
+                'Transport send flags verified: ' + (hc.transport_send_supported ? (hc.send_flags || []).join(', ') : 'not verified'),
+                'Inbound bridge plugin installed: ' + (hc.inbound_bridge_installed ? 'yes' : 'no — user-approved install required'),
+              ].concat((hc.notes || []).map(n => '• ' + n));
+              return '<div class="muted tiny" style="margin-bottom:8px;line-height:1.5">' + lines.map(l => h(l)).join('<br>') + '</div>';
+            })() +
             '<div class="row"><input class="input sm" id="hermes-test-target" style="max-width:280px" placeholder="whatsapp:…" value="' + h((data.hermes_targets || [])[0] || '') + '" /><button class="btn small" id="hermes-test">Send test notification</button></div>' +
             '<div class="muted tiny" style="margin-top:8px">Outbound works with the transport-only <span class="mono">hermes send</span>. Inbound commands require the user-approved Hermes plugin in <span class="mono">packaging/</span> (not installed automatically).</div></div>' +
           '<div class="card"><div class="card-title">Maintenance</div><div class="row"><button class="btn small" id="dg-backup">⛁ Backup database</button><button class="btn small" id="dg-cleanup">⌫ Clean stale temp files</button><span class="muted tiny">Backups go to <span class="mono">' + h(paths.backups_dir || '') + '</span></span></div></div>' +

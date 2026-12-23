@@ -5,12 +5,12 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use studio_core::models::{DownloadRecord, Job, JobStage, VoicePersona};
+use studio_core::models::{DownloadRecord, Job, JobStage, VoicePersona, VoiceProfile};
 use studio_core::stages::StageId;
 use studio_core::util::{new_id, now_rfc3339, sha256_str};
 use studio_core::{AppPaths, StudioError, StudioResult};
 use studio_db::Database;
-use studio_integrations::{assets::DownloadManager, ffmpeg, hyperframe, opencode, qwen, youtube};
+use studio_integrations::{assets::{DownloadManager, MediaCandidate}, ffmpeg, hyperframe, opencode, qwen, youtube};
 
 pub struct ExecContext<'a> {
     pub paths: &'a AppPaths,
@@ -348,7 +348,7 @@ async fn opencode_json(
 ) -> StudioResult<AiReply> {
     let model = validate_effective_opencode_model(ctx.job, ctx.settings)?;
     let client = opencode::OpenCodeClient::discover().await?;
-    let dir = ctx.paths.job_project_dir(&ctx.job.id).join("opencode");
+    let dir = ctx.paths.job_project_dir_for_mode(&ctx.job.id, &ctx.job.engine_mode).join("opencode");
     std::fs::create_dir_all(&dir)?;
     let allow_tools = setting(ctx.settings, "opencode.allow_tools", "false") == "true";
     let max_tool_calls: usize = setting(ctx.settings, "opencode.max_tool_calls", "4").parse().unwrap_or(4);
@@ -760,28 +760,69 @@ RULES:
     })
 }
 
+/// Resolve the approved, job-pinned voice profile. New jobs have a complete `voice_profile`
+/// in their settings snapshot; legacy jobs derive one from their persisted persona fields.
+pub fn effective_voice_profile(ctx: &ExecContext<'_>) -> StudioResult<VoiceProfile> {
+    if let Some(v) = ctx.job.settings_snapshot.get("voice_profile") {
+        if let Ok(mut p) = serde_json::from_value::<VoiceProfile>(v.clone()) {
+            if p.model.trim().is_empty() {
+                p.model = setting(ctx.settings, "qwen.model", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign").to_string();
+            }
+            if p.model_revision.trim().is_empty() {
+                p.model_revision = qwen::local_model_revision(&p.model).unwrap_or_default();
+            }
+            if p.persona_id.trim().is_empty() {
+                p.persona_id = ctx.job.voice_persona_id.clone().unwrap_or_else(|| "legacy".into());
+            }
+            if p.persona_name.trim().is_empty() {
+                p.persona_name = ctx.job.voice_persona_name.clone();
+            }
+            return Ok(p);
+        }
+    }
+    let mut p = qwen::profile_from_fields(ctx.settings, &ctx.job.voice_language, &ctx.job.voice_instruct);
+    p.persona_id = ctx.job.voice_persona_id.clone().unwrap_or_else(|| "legacy".into());
+    p.persona_name = ctx.job.voice_persona_name.clone();
+    p.supported_params = json!(["text", "language", "instruct", "speed", "seed"]);
+    Ok(p)
+}
+
 async fn voice_persona_selection(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
+    let profile = effective_voice_profile(ctx)?;
     let value = json!({
-        "persona_id": ctx.job.voice_persona_id,
-        "persona_name": ctx.job.voice_persona_name,
-        "language": ctx.job.voice_language,
-        "instruct": ctx.job.voice_instruct,
+        "persona_id": profile.persona_id,
+        "persona_name": profile.persona_name,
+        "provider": profile.provider,
+        "model": profile.model,
+        "model_revision": profile.model_revision,
+        "speaker_identity": profile.speaker_identity,
+        "language": profile.language,
+        "dialect_accent": profile.dialect_accent,
+        "instruct": profile.instruct,
+        "speed": profile.speed,
+        "seed": profile.seed,
+        "reference_audio": profile.reference_audio,
+        "clone_config": profile.clone_config,
+        "supported_params": profile.supported_params,
+        "reproducibility": profile.reproducibility,
+        "approved_at": profile.approved_at,
+        "approved_by": profile.approved_by,
+        "profile": profile,
         "engine": "Qwen3-TTS VoiceDesign",
-        "model": setting(ctx.settings, "qwen.model", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"),
         "capabilities": ["voice_design"],
-        "supported_parameters": ["text", "language", "instruct"],
-        "note": "Persona snapshot is stored with the job; changing the persona later does not silently change this job."
+        "note": "Approved voice profile is pinned in the job snapshot; all scenes and later stages use it. Any model/voice mismatch stops the stage explicitly."
     });
     let path = write_json(&ctx.temp_dir, "voice_selection.json", &value)?;
     Ok(StageExecution {
-        artifacts: vec![artifact("voice", "voice_selection.json", path, "application/json", json!({"persona": ctx.job.voice_persona_name}))],
+        artifacts: vec![artifact("voice", "voice_selection.json", path, "application/json", json!({"persona": profile.persona_name, "model": profile.model, "model_revision": profile.model_revision}))],
         ai_session_ref: None,
-        logs: format!("Voice persona '{}' selected", ctx.job.voice_persona_name),
+        logs: format!("Voice persona '{}' selected with pinned model {} ({})", profile.persona_name, profile.model, profile.model_revision),
     })
 }
 
 async fn voice_sample(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
     let sample_path = ctx.temp_dir.join("voice_sample.wav");
+    let profile = effective_voice_profile(ctx)?;
     let text = format!(
         "Welcome to {}. This is a short sample of how your narrator will sound.",
         ctx.job.topic.chars().take(70).collect::<String>()
@@ -791,27 +832,33 @@ async fn voice_sample(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
         ffmpeg::generate_silence(&sample_path, 2.5).await?;
         ctx.progress(95, "Sample ready".into());
         return Ok(StageExecution {
-            artifacts: vec![artifact("audio", "voice_sample.wav", sample_path, "audio/wav", json!({"simulated": true, "persona": ctx.job.voice_persona_name, "text": text}))],
+            artifacts: vec![artifact("audio", "voice_sample.wav", sample_path, "audio/wav", json!({"simulated": true, "persona": profile.persona_name, "text": text, "voice_profile": profile}))],
             ai_session_ref: None,
             logs: "Simulated voice sample (silence) generated".into(),
         });
     }
-    ctx.progress(15, "Loading Qwen3-TTS VoiceDesign model for sample".into());
+    ctx.progress(15, "Preflighting pinned Qwen3-TTS voice profile".into());
     let out_dir = ctx.temp_dir.join("qwen_sample");
-    let result = qwen::synthesize_sample(ctx.paths, ctx.settings, &ctx.job.voice_language, &ctx.job.voice_instruct, &text, &out_dir).await?;
+    let result = qwen::synthesize_sample_with_profile(ctx.paths, ctx.settings, &profile, &text, &out_dir).await?;
     let produced = result.files.first().ok_or_else(|| StudioError::new("tts_empty_output", "Qwen TTS returned no sample file").retryable(true))?;
     std::fs::copy(&produced.path, &sample_path)?;
     ctx.progress(95, "Sample ready".into());
+    let gen_cfg = produced.generation_config.clone();
     Ok(StageExecution {
-        artifacts: vec![artifact("audio", "voice_sample.wav", sample_path, "audio/wav", json!({"simulated": false, "persona": ctx.job.voice_persona_name, "sample_rate": result.sample_rate, "text": text}))],
+        artifacts: vec![artifact("audio", "voice_sample.wav", sample_path, "audio/wav", json!({
+            "simulated": false, "persona": profile.persona_name, "sample_rate": result.sample_rate, "text": text,
+            "model": result.model, "model_revision": result.model_revision,
+            "voice_profile": profile, "generation_config": gen_cfg,
+        }))],
         ai_session_ref: None,
-        logs: format!("Qwen3-TTS VoiceDesign sample generated in {:.1}s", result.seconds),
+        logs: format!("Qwen3-TTS VoiceDesign sample generated in {:.1}s with {} ({})", result.seconds, result.model, result.model_revision),
     })
 }
 
 async fn narration(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
     let script_val = read_latest_json(ctx.db, &ctx.job.id, "script", "script.json")?;
     let scenes = parse_script_scenes(&script_val)?;
+    let profile = effective_voice_profile(ctx)?;
     let scenes_dir = ctx.temp_dir.join("scenes");
     std::fs::create_dir_all(&scenes_dir)?;
     let mut audio_files: Vec<String> = Vec::new();
@@ -823,7 +870,10 @@ async fn narration(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
             ctx.progress((10 + (i * 70 / scenes.len().max(1))) as u8, format!("Generating simulated narration for {}", sc.id));
             ffmpeg::generate_silence(&path, sc.duration_seconds).await?;
             let dur = ffmpeg::probe_duration(&path).await.unwrap_or(sc.duration_seconds);
-            manifest_scenes.push(json!({"id": sc.id, "narration": sc.narration, "start_secs": cursor, "duration_secs": dur, "on_screen_text": sc.on_screen_text}));
+            manifest_scenes.push(json!({
+                "id": sc.id, "narration": sc.narration, "start_secs": cursor, "duration_secs": dur, "on_screen_text": sc.on_screen_text,
+                "generation_config": {"simulated": true, "engine_mode": "simulated", "text": sc.narration}
+            }));
             cursor += dur;
             audio_files.push(path.to_string_lossy().to_string());
         }
@@ -831,26 +881,29 @@ async fn narration(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
         let narration_path = ctx.temp_dir.join("narration.wav");
         ffmpeg::concat_wavs(&audio_files, &narration_path, false).await?;
         let total = ffmpeg::probe_duration(&narration_path).await.unwrap_or(cursor);
-        let manifest = json!({"scenes": manifest_scenes, "total_duration": total, "engine_mode": "simulated", "voice_persona": ctx.job.voice_persona_name, "language": ctx.job.voice_language, "sample_rate": 48000});
+        let manifest = json!({
+            "scenes": manifest_scenes, "total_duration": total, "engine_mode": "simulated",
+            "voice_persona": profile.persona_name, "voice_profile": profile, "language": profile.language,
+            "sample_rate": 48000, "simulated": true
+        });
         let manifest_path = write_json(&ctx.temp_dir, "narration_manifest.json", &manifest)?;
         ctx.progress(98, "Narration ready".into());
         return Ok(StageExecution {
             artifacts: vec![
                 artifact("audio", "narration.wav", narration_path, "audio/wav", json!({"simulated": true, "duration_secs": total, "scenes": scenes.len()})),
-                artifact("data", "narration_manifest.json", manifest_path, "application/json", json!({"scenes": scenes.len(), "duration_secs": total})),
+                artifact("data", "narration_manifest.json", manifest_path, "application/json", json!({"scenes": scenes.len(), "duration_secs": total, "simulated": true})),
             ],
             ai_session_ref: None,
             logs: format!("Simulated narration generated for {} scenes ({:.1}s)", scenes.len(), total),
         });
     }
-    ctx.progress(10, "Starting Qwen3-TTS narration worker".into());
+    ctx.progress(10, "Starting Qwen3-TTS narration worker with pinned voice profile".into());
     let scene_pairs: Vec<(String, String)> = scenes.iter().map(|s| (s.id.clone(), s.narration.clone())).collect();
     let out_dir = ctx.temp_dir.join("qwen_scenes");
-    let result = qwen::synthesize_scenes(
+    let result = qwen::synthesize_scenes_with_profile(
         ctx.paths,
         ctx.settings,
-        &ctx.job.voice_language,
-        &ctx.job.voice_instruct,
+        &profile,
         &scene_pairs,
         &out_dir,
         ctx.progress,
@@ -864,7 +917,10 @@ async fn narration(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
             .or_else(|| result.files.get(i))
             .ok_or_else(|| StudioError::new("tts_empty_output", format!("Qwen TTS returned no audio for scene {}", sc.id)).retryable(true))?;
         let dur = ffmpeg::probe_duration(Path::new(&file.path)).await.unwrap_or(sc.duration_seconds);
-        manifest_scenes.push(json!({"id": sc.id, "narration": sc.narration, "start_secs": cursor, "duration_secs": dur, "on_screen_text": sc.on_screen_text}));
+        manifest_scenes.push(json!({
+            "id": sc.id, "narration": sc.narration, "start_secs": cursor, "duration_secs": dur, "on_screen_text": sc.on_screen_text,
+            "audio_path": file.path, "generation_config": file.generation_config
+        }));
         cursor += dur;
         audio_files.push(file.path.clone());
     }
@@ -872,17 +928,96 @@ async fn narration(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
     let narration_path = ctx.temp_dir.join("narration.wav");
     ffmpeg::concat_wavs(&audio_files, &narration_path, false).await?;
     let total = ffmpeg::probe_duration(&narration_path).await.unwrap_or(cursor);
-    let manifest = json!({"scenes": manifest_scenes, "total_duration": total, "engine_mode": "live", "voice_persona": ctx.job.voice_persona_name, "language": ctx.job.voice_language, "sample_rate": 48000});
+    let manifest = json!({
+        "scenes": manifest_scenes, "total_duration": total, "engine_mode": "live",
+        "voice_persona": profile.persona_name, "voice_profile": profile,
+        "provider": result.model.is_empty().then(|| profile.provider.clone()).unwrap_or(profile.provider.clone()),
+        "model": if result.model.is_empty() { profile.model.clone() } else { result.model.clone() },
+        "model_revision": if result.model_revision.is_empty() { profile.model_revision.clone() } else { result.model_revision.clone() },
+        "reproducibility": result.reproducibility,
+        "generation_summary": result.metadata,
+        "language": profile.language, "sample_rate": 48000
+    });
     let manifest_path = write_json(&ctx.temp_dir, "narration_manifest.json", &manifest)?;
     ctx.progress(98, "Narration ready".into());
     Ok(StageExecution {
         artifacts: vec![
-            artifact("audio", "narration.wav", narration_path, "audio/wav", json!({"simulated": false, "duration_secs": total, "scenes": scenes.len(), "voice_persona": ctx.job.voice_persona_name})),
-            artifact("data", "narration_manifest.json", manifest_path, "application/json", json!({"scenes": scenes.len(), "duration_secs": total})),
+            artifact("audio", "narration.wav", narration_path, "audio/wav", json!({"simulated": false, "duration_secs": total, "scenes": scenes.len(), "voice_persona": profile.persona_name, "model": profile.model, "model_revision": profile.model_revision})),
+            artifact("data", "narration_manifest.json", manifest_path, "application/json", json!({"scenes": scenes.len(), "duration_secs": total, "model": profile.model, "model_revision": profile.model_revision})),
         ],
         ai_session_ref: None,
-        logs: format!("Qwen3-TTS VoiceDesign narration generated for {} scenes in {:.1}s", scenes.len(), result.seconds),
+        logs: format!("Qwen3-TTS VoiceDesign narration generated for {} scenes in {:.1}s with pinned {} ({})", scenes.len(), result.seconds, profile.model, profile.model_revision),
     })
+}
+
+fn asset_entry(a: &studio_core::models::Asset) -> Value {
+    json!({
+        "asset_id": a.id,
+        "filename": a.filename,
+        "path": a.path,
+        "mime": a.mime,
+        "size": a.size,
+        "checksum": a.checksum,
+        "source_url": a.source_url,
+        "tags": a.tags,
+        "license": a.license,
+        "license_status": a.license_status,
+        "provenance": a.provenance,
+        "creator": a.provenance.get("creator").cloned().unwrap_or(Value::Null),
+        "publisher": a.provenance.get("publisher").cloned().unwrap_or(Value::Null),
+        "attribution": a.provenance.get("attribution").cloned().unwrap_or(Value::Null),
+        "page_url": a.provenance.get("page_url").cloned().or_else(|| a.provenance.get("landing_url").cloned()).unwrap_or(Value::Null),
+        "license_url": a.provenance.get("license_url").cloned().unwrap_or(Value::Null),
+        "retrieved_at": a.provenance.get("retrieved_at").cloned().unwrap_or(Value::Null),
+        "media_type": a.provenance.get("media_type").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn read_optional_latest_json(db: &Database, job_id: &str, kind: &str, name: &str) -> Option<Value> {
+    let v = db.latest_artifact_by_name(job_id, kind, name).ok().flatten()?;
+    let raw = std::fs::read_to_string(v.path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn push_query(out: &mut Vec<String>, raw: &str) {
+    let cleaned: String = raw
+        .split_whitespace()
+        .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
+        .take(8)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = cleaned.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    if cleaned.len() >= 3 && !out.iter().any(|q| q.eq_ignore_ascii_case(&cleaned)) {
+        out.push(cleaned);
+    }
+}
+
+fn discovery_queries(script: &Value, job: &Job) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(t) = script.get("title").and_then(|v| v.as_str()) {
+        push_query(&mut out, t);
+    }
+    if let Some(scenes) = script.get("scenes").and_then(|v| v.as_array()) {
+        for sc in scenes {
+            if let Some(reqs) = sc.get("asset_requirements").and_then(|v| v.as_array()) {
+                for r in reqs {
+                    if let Some(s) = r.as_str() {
+                        push_query(&mut out, s);
+                    }
+                }
+            }
+            if out.len() < 4 {
+                if let Some(v) = sc.get("visual_concept").and_then(|v| v.as_str()) {
+                    push_query(&mut out, v);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        push_query(&mut out, &job.topic);
+    }
+    out.truncate(4);
+    out
 }
 
 async fn asset_discovery(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
@@ -893,101 +1028,278 @@ async fn asset_discovery(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> 
     let library: Vec<Value> = assets
         .iter()
         .filter(|a| a.tags.iter().any(|t| t == &job_tag))
-        .map(|a| json!({"asset_id": a.id, "filename": a.filename, "mime": a.mime, "tags": a.tags, "license": a.license, "license_status": a.license_status}))
+        .map(asset_entry)
         .collect();
     let requirements: Vec<Value> = scenes
         .iter()
         .map(|s| json!({"scene_id": s.id, "requirements": s.asset_requirements, "visual_concept": s.visual_concept}))
         .collect();
+
+    let mut candidates: Vec<Value> = Vec::new();
+    let mut failures: Vec<Value> = Vec::new();
+    let mut queries: Vec<String> = Vec::new();
+    let mut discovery_method = "simulated";
+    if mode(ctx.job) == "live" {
+        if !ctx.job.asset_urls.is_empty() {
+            discovery_method = "explicit_urls";
+            for (idx, url) in ctx.job.asset_urls.iter().take(10).enumerate() {
+                ctx.progress((15 + idx as u8 * 10).min(70), format!("Inspecting provided asset URL {}/{}", idx + 1, ctx.job.asset_urls.len()));
+                match crate::executors::inspect_url(url).await {
+                    Ok(found) => {
+                        for mut c in found {
+                            if candidates.len() >= 12 { break; }
+                            c.metadata["input_url"] = json!(url);
+                            candidates.push(serde_json::to_value(&c)?);
+                        }
+                    }
+                    Err(e) => {
+                        failures.push(json!({
+                            "stage": "asset_discovery",
+                            "provider": "user_url",
+                            "url": url,
+                            "code": e.code,
+                            "message": e.message,
+                            "retryable": e.retryable,
+                        }));
+                    }
+                }
+            }
+        } else {
+            discovery_method = "openverse";
+            queries = discovery_queries(&script_val, ctx.job);
+            ctx.progress(30, "Searching for relevant openly licensed assets".into());
+            let (found, mut errs) = studio_integrations::assets::discover_openverse_assets(&queries, 4, 6).await;
+            for c in found {
+                candidates.push(serde_json::to_value(&c)?);
+            }
+            failures.append(&mut errs);
+        }
+    }
+    // Prefer images (safer/faster to download and display), then videos, then audio.
+    candidates.sort_by_key(|c| match c.get("media_type").and_then(|m| m.as_str()) {
+        Some("image") => 0,
+        Some("video") => 1,
+        _ => 2,
+    });
+    let max_selected = if ctx.job.asset_urls.is_empty() { 4 } else { 10 };
+    for (i, c) in candidates.iter_mut().enumerate() {
+        if let Some(obj) = c.as_object_mut() {
+            obj.insert("selected".into(), json!(i < max_selected));
+        }
+    }
+
     let value = json!({
         "required": requirements,
         "provided_urls": ctx.job.asset_urls,
         "library_assets_for_job": library,
         "job_tag": job_tag,
-        "license_policy": "Unknown/unverified licenses are marked and require human review before publishing.",
+        "discovery_method": discovery_method,
+        "queries": queries,
+        "candidates": candidates,
+        "failures": failures,
+        "license_policy": "Unknown/unverified licenses are marked and require human review before publishing. Provider-reported licenses keep creator/publisher/attribution metadata.",
         "engine_mode": mode(ctx.job),
     });
     let path = write_json(&ctx.temp_dir, "asset_plan.json", &value)?;
+    ctx.progress(90, "Asset plan saved".into());
+    let logs = if mode(ctx.job) == "simulated" {
+        format!("Simulated asset plan created: {} scenes, {} provided URLs (no network discovery in simulated mode)", scenes.len(), ctx.job.asset_urls.len())
+    } else if ctx.job.asset_urls.is_empty() {
+        format!("Automatic asset discovery evaluated {} candidates from {} queries ({} failures)", candidates.len(), queries.len(), failures.len())
+    } else {
+        format!("Inspected {} provided asset URL(s): {} media candidates ({} failures)", ctx.job.asset_urls.len(), candidates.len(), failures.len())
+    };
     Ok(StageExecution {
-        artifacts: vec![artifact("assets", "asset_plan.json", path, "application/json", json!({"provided_urls": ctx.job.asset_urls.len(), "library_assets": library.len()}))],
+        artifacts: vec![artifact(
+            "assets",
+            "asset_plan.json",
+            path,
+            "application/json",
+            json!({"provided_urls": ctx.job.asset_urls.len(), "library_assets": library.len(), "method": discovery_method}),
+        )],
         ai_session_ref: None,
-        logs: format!("Asset plan created: {} scenes, {} provided URLs, {} library assets tagged for this job", scenes.len(), ctx.job.asset_urls.len(), library.len()),
+        logs,
     })
+}
+
+async fn inspect_url(url: &str) -> StudioResult<Vec<MediaCandidate>> {
+    studio_integrations::assets::inspect_url_candidates(url, 6).await
+}
+
+async fn acquire_candidate(
+    ctx: &ExecContext<'_>,
+    manager: &DownloadManager,
+    job_tag: &str,
+    candidate: &Value,
+    idx: usize,
+    total: usize,
+    acquired: &mut Vec<Value>,
+    failures: &mut Vec<Value>,
+    seen_ids: &mut std::collections::HashSet<String>,
+) -> StudioResult<()> {
+    let url = candidate.get("url").and_then(|u| u.as_str()).unwrap_or("").trim().to_string();
+    if url.is_empty() {
+        return Ok(());
+    }
+    // Reuse an existing library asset with the same source URL.
+    if let Some(existing) = ctx.db.list_assets()?.into_iter().find(|a| a.source_url.as_deref() == Some(url.as_str())) {
+        if seen_ids.insert(existing.id.clone()) {
+            acquired.push(asset_entry(&existing));
+        }
+        return Ok(());
+    }
+    ctx.progress((15 + idx * 60 / total.max(1)) as u8, format!("Downloading asset {}/{}", idx + 1, total));
+    let mut metadata = candidate.get("metadata").cloned().unwrap_or_else(|| json!({}));
+    if let Some(obj) = metadata.as_object_mut() {
+        for key in ["title", "creator", "publisher", "provider", "provider_source", "license", "license_url", "landing_url", "page_url", "media_type", "query", "discovered_via", "source", "attribution", "expected_bytes", "filesize", "input_url"] {
+            if let Some(v) = candidate.get(key).filter(|v| !v.is_null()) {
+                obj.entry(key.to_string()).or_insert_with(|| v.clone());
+            }
+        }
+        obj.insert("candidate_url".into(), json!(url));
+    }
+    let license_raw = candidate.get("license").and_then(|l| l.as_str()).map(str::trim).unwrap_or("");
+    let license = if license_raw.is_empty() || license_raw.eq_ignore_ascii_case("unknown") { None } else { Some(license_raw.to_string()) };
+    let source = candidate.get("source").and_then(|s| s.as_str()).unwrap_or("asset_discovery");
+    let license_status = if license.is_some() {
+        match source {
+            "openverse" => "provider_reported",
+            "user_url" | "direct_url" => "user_declared",
+            _ => "provider_reported",
+        }
+    } else {
+        "unverified"
+    };
+    let rec = match manager
+        .start_download_with(&url, vec![job_tag.to_string()], license.clone(), Some(license_status.to_string()), metadata, false, source)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            failures.push(json!({"stage": "asset_acquisition", "url": url, "code": e.code, "message": e.message, "retryable": e.retryable}));
+            return Ok(());
+        }
+    };
+    if rec.status == "needs_confirmation" {
+        failures.push(json!({
+            "stage": "asset_acquisition",
+            "url": url,
+            "download_id": rec.id,
+            "code": "asset_confirmation_required",
+            "message": rec.error.clone().unwrap_or_else(|| "Large download requires explicit confirmation".into()),
+            "guidance": "Open Asset Library, confirm this large download (and tag it for this job if needed), then rerun the asset acquisition stage.",
+            "retryable": true,
+        }));
+        return Ok(());
+    }
+    let mut current = rec.clone();
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(d) = ctx.db.get_download(&rec.id)? {
+            current = d;
+        }
+        match current.status.as_str() {
+            "completed" => break,
+            "failed" | "needs_confirmation" => {
+                failures.push(json!({
+                    "stage": "asset_acquisition",
+                    "url": url,
+                    "download_id": current.id,
+                    "code": if current.status == "needs_confirmation" { "asset_confirmation_required" } else { "download_failed" },
+                    "message": current.error.clone().unwrap_or_else(|| "Asset download failed".into()),
+                    "retryable": current.status == "failed",
+                }));
+                return Ok(());
+            }
+            _ => {
+                if started.elapsed() > std::time::Duration::from_secs(1800) {
+                    failures.push(json!({"stage": "asset_acquisition", "url": url, "download_id": current.id, "code": "download_timeout", "message": "Asset download timed out", "retryable": true}));
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+        }
+    }
+    if let Some(asset_id) = current.asset_id {
+        if let Some(a) = ctx.db.get_asset(&asset_id)? {
+            if seen_ids.insert(a.id.clone()) {
+                acquired.push(asset_entry(&a));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn asset_acquisition(ctx: &ExecContext<'_>) -> StudioResult<StageExecution> {
     let job_tag = format!("job:{}", &ctx.job.id[..ctx.job.id.len().min(8)]);
     let mut acquired: Vec<Value> = Vec::new();
+    let mut failures: Vec<Value> = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     // Existing library assets explicitly tagged for this job are always included.
     for a in ctx.db.list_assets()? {
         if a.tags.iter().any(|t| t == &job_tag) {
             seen_ids.insert(a.id.clone());
-            acquired.push(json!({"asset_id": a.id, "filename": a.filename, "path": a.path, "mime": a.mime, "source_url": a.source_url, "tags": a.tags, "license": a.license, "license_status": a.license_status}));
+            acquired.push(asset_entry(&a));
+        }
+    }
+    let plan = read_optional_latest_json(ctx.db, &ctx.job.id, "assets", "asset_plan.json");
+    if let Some(plan) = &plan {
+        if let Some(errs) = plan.get("failures").and_then(|f| f.as_array()) {
+            for e in errs {
+                if !failures.iter().any(|x| x == e) {
+                    failures.push(e.clone());
+                }
+            }
         }
     }
     if mode(ctx.job) == "simulated" {
         for url in &ctx.job.asset_urls {
             acquired.push(json!({"asset_id": Value::Null, "filename": "simulated-unfetched", "path": Value::Null, "mime": "application/octet-stream", "source_url": url, "tags": [job_tag], "license": "unknown", "license_status": "unverified", "simulated": true}));
         }
-    } else if !ctx.job.asset_urls.is_empty() {
-        let manager = DownloadManager::new(ctx.paths.clone(), ctx.db.clone());
-        for (idx, url) in ctx.job.asset_urls.iter().enumerate() {
-            // Reuse a previously downloaded asset with the same source URL.
-            if let Some(existing) = ctx.db.list_assets()?.into_iter().find(|a| a.source_url.as_deref() == Some(url.as_str())) {
-                if seen_ids.insert(existing.id.clone()) {
-                    acquired.push(json!({"asset_id": existing.id, "filename": existing.filename, "path": existing.path, "mime": existing.mime, "source_url": existing.source_url, "tags": existing.tags, "license": existing.license, "license_status": existing.license_status}));
-                }
-                continue;
-            }
-            ctx.progress((15 + idx * 60 / ctx.job.asset_urls.len().max(1)) as u8, format!("Downloading asset {}/{}", idx + 1, ctx.job.asset_urls.len()));
-            let rec = manager.start_download(url, vec![job_tag.clone()], None, false).await?;
-            if rec.status == "needs_confirmation" {
-                return Err(StudioError::new(
-                    "asset_confirmation_required",
-                    format!("Asset download requires explicit confirmation: {}", rec.error.clone().unwrap_or_default()),
-                )
-                .guidance("Open Asset Library, add this URL with 'Confirm large download' enabled, tag it with the job tag, then retry this stage."));
-            }
-            let mut current = rec.clone();
-            let started = std::time::Instant::now();
-            loop {
-                if let Some(d) = ctx.db.get_download(&rec.id)? {
-                    current = d;
-                }
-                match current.status.as_str() {
-                    "completed" => break,
-                    "failed" | "needs_confirmation" => {
-                        return Err(StudioError::new(
-                            if current.status == "needs_confirmation" { "asset_confirmation_required" } else { "download_failed" },
-                            current.error.clone().unwrap_or_else(|| "Asset download failed".into()),
-                        )
-                        .retryable(current.status == "failed")
-                        .guidance("Check the URL or use Asset Library to download and tag the asset, then retry this stage."));
-                    }
-                    _ => {
-                        if started.elapsed() > std::time::Duration::from_secs(1800) {
-                            return Err(StudioError::new("download_timeout", "Asset download timed out").retryable(true));
+    } else {
+        let mut candidates: Vec<Value> = plan
+            .as_ref()
+            .and_then(|p| p.get("candidates").and_then(|c| c.as_array()).cloned())
+            .unwrap_or_default();
+        // Legacy jobs without an asset_plan artifact: inspect explicit URLs now.
+        if candidates.is_empty() && !ctx.job.asset_urls.is_empty() {
+            for url in ctx.job.asset_urls.iter().take(10) {
+                match inspect_url(url).await {
+                    Ok(found) => {
+                        for c in found {
+                            if let Ok(v) = serde_json::to_value(&c) {
+                                candidates.push(v);
+                            }
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                     }
-                }
-            }
-            if let Some(asset_id) = current.asset_id {
-                if let Some(a) = ctx.db.get_asset(&asset_id)? {
-                    if seen_ids.insert(a.id.clone()) {
-                        acquired.push(json!({"asset_id": a.id, "filename": a.filename, "path": a.path, "mime": a.mime, "source_url": a.source_url, "tags": a.tags, "license": a.license, "license_status": a.license_status}));
-                    }
+                    Err(e) => failures.push(json!({"stage": "asset_acquisition", "url": url, "code": e.code, "message": e.message, "retryable": e.retryable})),
                 }
             }
         }
+        let selected: Vec<Value> = candidates
+            .into_iter()
+            .filter(|c| c.get("selected").and_then(|s| s.as_bool()).unwrap_or(true))
+            .collect();
+        let manager = DownloadManager::new(ctx.paths.clone(), ctx.db.clone());
+        let total = selected.len();
+        for (idx, cand) in selected.iter().enumerate() {
+            acquire_candidate(ctx, &manager, &job_tag, cand, idx, total, &mut acquired, &mut failures, &mut seen_ids).await?;
+        }
     }
-    let value = json!({"assets": acquired, "job_tag": job_tag, "engine_mode": mode(ctx.job), "note": "License status is 'unverified' unless declared by the user."});
+    let value = json!({
+        "assets": acquired,
+        "failures": failures,
+        "job_tag": job_tag,
+        "engine_mode": mode(ctx.job),
+        "discovery_method": plan.as_ref().and_then(|p| p.get("discovery_method")).cloned().unwrap_or(Value::Null),
+        "note": "License status is 'unverified' unless declared by the user or reported by a discovery provider. Attribution metadata must stay with the asset. Failures are reported here without fabricating assets."
+    });
     let path = write_json(&ctx.temp_dir, "acquired_assets.json", &value)?;
+    ctx.progress(98, "Asset acquisition manifest saved".into());
     Ok(StageExecution {
-        artifacts: vec![artifact("assets", "acquired_assets.json", path, "application/json", json!({"assets": acquired.len()}))],
+        artifacts: vec![artifact("assets", "acquired_assets.json", path, "application/json", json!({"assets": acquired.len(), "failures": failures.len()}))],
         ai_session_ref: None,
-        logs: format!("Asset acquisition complete: {} assets available", acquired.len()),
+        logs: format!("Asset acquisition complete: {} assets available, {} failure(s) reported", acquired.len(), failures.len()),
     })
 }
 
@@ -1078,7 +1390,12 @@ async fn hyperframe_prepare(ctx: &ExecContext<'_>) -> StudioResult<StageExecutio
         accent_index: (sha256_str(&ctx.job.id).as_bytes()[0] as u32) % 4,
     };
     ctx.progress(15, "Generating versioned Hyperframes project".into());
-    let project_dir = hyperframe::next_project_dir(&ctx.paths.projects_dir, &ctx.job.id)?;
+    let project_root = if mode(ctx.job) == "simulated" {
+        ctx.paths.projects_dir.join("test-runs")
+    } else {
+        ctx.paths.projects_dir.clone()
+    };
+    let project_dir = hyperframe::next_project_dir(&project_root, &ctx.job.id)?;
     let info = hyperframe::generate_project(&project_dir, &spec, &ctx.paths.gsap_js, &image_sources)?;
     let (project_hash, file_count) = hyperframe::hash_project_tree(&project_dir)?;
     let manifest = json!({

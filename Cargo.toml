@@ -37,3 +37,4 @@ clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 urlencoding = "2"
 mime_guess = "2"
+regex = "1"

@@ -46,6 +46,7 @@ impl IntoResponse for ApiError {
             "not_found" => StatusCode::NOT_FOUND,
             "validation_error" => StatusCode::BAD_REQUEST,
             "unauthorized" => StatusCode::UNAUTHORIZED,
+            "hermes_sender_not_allowed" => StatusCode::FORBIDDEN,
             "conflict" | "job_not_running" => StatusCode::CONFLICT,
             "approval_artifacts_missing" | "publishing_approval_invalid" => StatusCode::PRECONDITION_FAILED,
             c if c.starts_with("opencode_auth") || c.starts_with("youtube_auth") => StatusCode::UNAUTHORIZED,

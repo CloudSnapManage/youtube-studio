@@ -161,6 +161,7 @@ impl StageId {
             AssetReview => Some(AssetDiscovery),
             RenderReview => Some(Render),
             PublishingReview => Some(Metadata),
+            FinalPublishingApproval => Some(PublishingReview),
             _ => None,
         }
     }

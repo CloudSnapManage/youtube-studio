@@ -208,6 +208,19 @@ fn row_persona(r: &Row<'_>) -> rusqlite::Result<VoicePersona> {
         sample_updated_at: r.get("sample_updated_at")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
+        provider: r.get("provider").unwrap_or_else(|_| "qwen_tts".into()),
+        model: r.get("model").unwrap_or_else(|_| "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign".into()),
+        model_revision: r.get("model_revision").unwrap_or_default(),
+        speaker_identity: r.get("speaker_identity").unwrap_or_default(),
+        dialect_accent: r.get("dialect_accent").unwrap_or_default(),
+        speed: r.get("speed").unwrap_or(1.0),
+        seed: r.get("seed").ok(),
+        reference_audio: r.get("reference_audio").ok(),
+        clone_config: r.get::<_, String>("clone_config").map(|s| parse_json(&s)).unwrap_or_else(|_| serde_json::json!({})),
+        supported_params: r.get::<_, String>("supported_params").map(|s| parse_json(&s)).unwrap_or_else(|_| serde_json::json!(["text", "language", "instruct"])),
+        approved_at: r.get("approved_at").ok(),
+        approved_by: r.get("approved_by").ok(),
+        reproducibility: r.get("reproducibility").unwrap_or_else(|_| "deterministic_greedy".into()),
     })
 }
 
@@ -245,6 +258,10 @@ fn row_download(r: &Row<'_>) -> rusqlite::Result<DownloadRecord> {
         confirm_large: r.get::<_, i64>("confirm_large")? != 0,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
+        source: r.get("source").unwrap_or_else(|_| "user".into()),
+        metadata: r.get::<_, String>("metadata").map(|s| parse_json(&s)).unwrap_or_else(|_| serde_json::json!({})),
+        license: r.get("license").ok(),
+        license_status: r.get("license_status").ok(),
     })
 }
 
@@ -264,6 +281,24 @@ fn row_schedule(r: &Row<'_>) -> rusqlite::Result<Schedule> {
         last_job_id: r.get("last_job_id")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
+    })
+}
+
+fn row_hermes_command(r: &Row<'_>) -> rusqlite::Result<HermesCommandRecord> {
+    let versions: String = r.get("artifact_versions")?;
+    Ok(HermesCommandRecord {
+        id: r.get("id")?,
+        message_id: r.get("message_id")?,
+        sender: r.get("sender")?,
+        raw_command: r.get("raw_command")?,
+        command: r.get("command")?,
+        job_id: r.get("job_id")?,
+        stage_id: r.get("stage_id")?,
+        actor: r.get("actor")?,
+        outcome: r.get("outcome")?,
+        reply: r.get("reply")?,
+        artifact_versions: parse_json(&versions),
+        created_at: r.get("created_at")?,
     })
 }
 
@@ -784,11 +819,16 @@ impl Database {
         }
         tx.execute(
             "INSERT INTO voice_personas(id, name, description, language, instruct, tags, is_default, sample_path,
-                sample_text, sample_updated_at, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                sample_text, sample_updated_at, created_at, updated_at, provider, model, model_revision,
+                speaker_identity, dialect_accent, speed, seed, reference_audio, clone_config, supported_params,
+                approved_at, approved_by, reproducibility)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
             params![
                 p.id, p.name, p.description, p.language, p.instruct, to_json(&p.tags), p.is_default as i64,
-                p.sample_path, p.sample_text, p.sample_updated_at, p.created_at, p.updated_at
+                p.sample_path, p.sample_text, p.sample_updated_at, p.created_at, p.updated_at,
+                p.provider, p.model, p.model_revision, p.speaker_identity, p.dialect_accent, p.speed, p.seed,
+                p.reference_audio, to_json(&p.clone_config), to_json(&p.supported_params),
+                p.approved_at, p.approved_by, p.reproducibility
             ],
         )?;
         tx.commit()?;
@@ -803,10 +843,15 @@ impl Database {
         }
         tx.execute(
             "UPDATE voice_personas SET name=?2, description=?3, language=?4, instruct=?5, tags=?6, is_default=?7,
-                sample_path=?8, sample_text=?9, sample_updated_at=?10, updated_at=?11 WHERE id=?1",
+                sample_path=?8, sample_text=?9, sample_updated_at=?10, updated_at=?11, provider=?12, model=?13,
+                model_revision=?14, speaker_identity=?15, dialect_accent=?16, speed=?17, seed=?18,
+                reference_audio=?19, clone_config=?20, supported_params=?21, approved_at=?22, approved_by=?23,
+                reproducibility=?24 WHERE id=?1",
             params![
                 p.id, p.name, p.description, p.language, p.instruct, to_json(&p.tags), p.is_default as i64,
-                p.sample_path, p.sample_text, p.sample_updated_at, p.updated_at
+                p.sample_path, p.sample_text, p.sample_updated_at, p.updated_at, p.provider, p.model,
+                p.model_revision, p.speaker_identity, p.dialect_accent, p.speed, p.seed, p.reference_audio,
+                to_json(&p.clone_config), to_json(&p.supported_params), p.approved_at, p.approved_by, p.reproducibility
             ],
         )?;
         tx.commit()?;
@@ -881,10 +926,11 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO downloads(id, url, asset_id, status, progress, bytes_downloaded, total_bytes, file_path, error,
-                confirm_large, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                confirm_large, created_at, updated_at, source, metadata, license, license_status)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             params![
                 d.id, d.url, d.asset_id, d.status, d.progress, d.bytes_downloaded, d.total_bytes, d.file_path, d.error,
-                d.confirm_large as i64, d.created_at, d.updated_at
+                d.confirm_large as i64, d.created_at, d.updated_at, d.source, to_json(&d.metadata), d.license, d.license_status
             ],
         )?;
         Ok(())
@@ -894,10 +940,11 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE downloads SET asset_id=?2, status=?3, progress=?4, bytes_downloaded=?5, total_bytes=?6,
-                file_path=?7, error=?8, confirm_large=?9, updated_at=?10 WHERE id=?1",
+                file_path=?7, error=?8, confirm_large=?9, updated_at=?10, source=?11, metadata=?12, license=?13,
+                license_status=?14 WHERE id=?1",
             params![
                 d.id, d.asset_id, d.status, d.progress, d.bytes_downloaded, d.total_bytes, d.file_path, d.error,
-                d.confirm_large as i64, d.updated_at
+                d.confirm_large as i64, d.updated_at, d.source, to_json(&d.metadata), d.license, d.license_status
             ],
         )?;
         Ok(())
@@ -918,6 +965,36 @@ impl Database {
         for r in rows {
             out.push(r?);
         }
+        Ok(out)
+    }
+
+    // ---------------- hermes command history ----------------
+    pub fn find_hermes_command_by_message_id(&self, message_id: &str) -> StudioResult<Option<HermesCommandRecord>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row("SELECT * FROM hermes_commands WHERE message_id = ?1", params![message_id], row_hermes_command)
+            .optional()?)
+    }
+
+    pub fn insert_hermes_command(&self, c: &HermesCommandRecord) -> StudioResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO hermes_commands(id, message_id, sender, raw_command, command, job_id, stage_id, actor, outcome, reply, artifact_versions, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                c.id, c.message_id, c.sender, c.raw_command, c.command, c.job_id, c.stage_id, c.actor, c.outcome,
+                c.reply, to_json(&c.artifact_versions), c.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_hermes_commands(&self, limit: i64) -> StudioResult<Vec<HermesCommandRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT * FROM hermes_commands ORDER BY created_at DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit], row_hermes_command)?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
         Ok(out)
     }
 

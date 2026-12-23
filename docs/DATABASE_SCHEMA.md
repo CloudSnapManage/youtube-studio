@@ -48,13 +48,16 @@ PK `id` AUTOINCREMENT; optional `job_id`, `stage_id`; `level`, `event`, `message
 `key` TEXT PK, `value` TEXT, `updated_at`. Non-secret configuration only.
 
 ### `voice_personas`
-PK `id`; `name`, `description`, `language`, `instruct`, `tags` JSON, `is_default`, `sample_path`, `sample_text`, `sample_updated_at`, `created_at`, `updated_at`. Seed: `persona_calm_curator`.
+PK `id`; `name`, `description`, `language`, `instruct`, `tags` JSON, `is_default`, `sample_path`, `sample_text`, `sample_updated_at`, `created_at`, `updated_at`; profile fields added by migration `0002`: `provider` (default `qwen_tts`), `model` (default cached VoiceDesign), `model_revision`, `speaker_identity`, `dialect_accent`, `speed` (default 1.0), `seed`, `reference_audio`, `clone_config` JSON, `supported_params` JSON, `approved_at`, `approved_by`, `reproducibility` (default `deterministic_greedy`). Seed: `persona_calm_curator`.
 
 ### `assets`
-PK `id`; `filename`, `path`, `mime`, `size`, `checksum` UNIQUE (SHA-256 dedupe), `source_url`, `provenance` JSON, `license` (default `unknown`), `license_status` (default `unverified`), `tags` JSON, `status`, `created_at`.
+PK `id`; `filename`, `path`, `mime`, `size`, `checksum` UNIQUE (SHA-256 dedupe), `source_url`, `provenance` JSON (source, creator/publisher, license, attribution, retrieved_at, candidate metadata), `license` (default `unknown`), `license_status` (default `unverified`), `tags` JSON, `status`, `created_at`.
 
 ### `downloads`
-PK `id`; `url`, `asset_id`, `status` (queued/downloading/completed/failed/cancelled/needs_confirmation), `progress`, `bytes_downloaded`, `total_bytes`, `file_path`, `error`, `confirm_large`, `created_at`, `updated_at`.
+PK `id`; `url`, `asset_id`, `status` (queued/downloading/completed/failed/cancelled/needs_confirmation), `progress`, `bytes_downloaded`, `total_bytes`, `file_path`, `error`, `confirm_large`, `created_at`, `updated_at`; metadata fields added by migration `0003`: `source` (default `user`, e.g. `user`/`asset_discovery`/`openverse`), `metadata` JSON, `license`, `license_status`.
+
+### `hermes_commands`
+Added by migration `0002`. PK `id`; `message_id` UNIQUE (inbound idempotency), `sender`, `raw_command`, `command`, `job_id`, `stage_id`, `actor`, `outcome`, `reply`, `artifact_versions` JSON, `created_at`. Indexes on `created_at DESC` and `(job_id, created_at DESC)`. Persists every authorized, unauthorized and malformed inbound attempt for audit and duplicate replay.
 
 ### `schedules`
 PK `id`; `name`, `cron_expr`, `interval_minutes`, `topic`, `config` JSON, `enabled`, `catch_up`, `next_run_at`, `last_run_at`, `last_job_id`, `created_at`, `updated_at`.
@@ -67,4 +70,4 @@ PK `id`; `name`, `cron_expr`, `interval_minutes`, `topic`, `config` JSON, `enabl
 - Multi-row operations (job + stages creation, stage updates + checkpoint + artifact version, approval invalidation) are executed in transactions where consistency matters; single statements are autocommit.
 - `Database::backup_database(target)` runs `VACUUM INTO '<target>'` for a consistent online snapshot; the Diagnostics UI exposes backup creation.
 - Tests verify settings survive reopening the DB and that a backup captures a consistent earlier state.
-- Migration is forward-only: future schema changes should append idempotent `ALTER TABLE`/`CREATE TABLE` statements guarded by `PRAGMA user_version` or existence checks.
+- Migration is forward-only: future schema changes should append idempotent `ALTER TABLE`/`CREATE TABLE` statements guarded by `PRAGMA user_version` or existence checks. Applied migrations are tracked in `schema_migrations`; `0002_voice_profiles_hermes_commands` and `0003_download_metadata` are additive with defaults and were verified against a copy of the existing user DB (all rows preserved).

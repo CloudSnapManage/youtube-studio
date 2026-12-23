@@ -11,11 +11,12 @@ Nothing is uploaded or published without an explicit human approval bound to the
 - **Crash/restart recovery**: interrupted stages resume from persisted state; completed artifacts are reused, never regenerated unnecessarily.
 - **Approvals**: Balanced (default), Strict and Autonomous profiles; sensitive topics automatically escalate to Strict. Approve / reject / request changes with feedback. Approvals are bound to artifact version IDs + content hashes and invalidated when a bound artifact changes.
 - **Research & script** via the local OpenCode service, with source registry and claim traceability (`unverified` when no source is provided; no fabricated citations).
-- **Voice** with Qwen3-TTS VoiceDesign only (local GPU), persona CRUD, sample review and scene narration; no silent cloud fallback.
-- **Assets**: managed library, provenance/license tracking (`unverified` until confirmed), checksum dedupe, resumable downloads, yt-dlp support, confirmation for files over 1 GB.
+- **Voice** with Qwen3-TTS VoiceDesign only (local GPU), persistent approved voice profiles pinned per job (provider, exact model/revision, speaker identity, language/dialect, speed, seed, reference/clone config, reproducibility), sample review and scene narration with per-segment generation config; no silent cloud fallback or model switching.
+- **Assets**: managed library, provenance/license/attribution tracking (`unverified` until confirmed), checksum dedupe, webpage media/metadata inspection, automatic Openverse discovery when `asset_urls` is empty, content-type validation, resumable downloads, yt-dlp support, confirmation for files over 1 GiB; unknown licenses are never assumed free.
 - **Video**: Hyperframes is the primary renderer (real CLI with `@hf-progress` / `@hf-result` parsing); FFmpeg handles media preparation, audio mixing and verification. Manual edits to the Hyperframes project are detected and preserved.
 - **Publishing**: YouTube Data API v3 OAuth with token refresh, resumable upload with progress and post-upload verification, thumbnail upload, default visibility `unlisted`, saved upload receipt. Without OAuth the upload stage fails clearly; it never claims a live upload.
-- **Notifications**: outbound WhatsApp/other Hermes targets via `hermes send`; optional inbound bridge plugin (not installed automatically) with sender allowlist.
+- **Notifications**: transport-only Hermes outbound notifications (`hermes send`) plus an optional inbound bridge plugin (not installed automatically). Deterministic commands (`STATUS`/`JOBS`/`LIST`, `APPROVE`, `REJECT`, `FEEDBACK`) are authorized/validated/executed by the Rust daemon with exact sender allowlist, stage/artifact-version checks, message-ID idempotency and command history; Hermes never invokes its LLM for these and OpenCode is never used.
+- **Workflow state**: engine is authoritative with explicit live vs simulated test-run mode, job-pinned settings/voice snapshot, isolated test-run namespaces, persistent checkpoints/recovery/retries/dependencies/timeouts, and resumable stages.
 - **Scheduler**: persisted cron/interval schedules with missed-run catch-up (exactly once) and recovery after restart.
 - **Diagnostics**: dependency versions, GPU check, resources, backup/cleanup, paths, logs.
 
@@ -98,4 +99,4 @@ The suite covers cron scheduling, filename sanitization, DB persistence/backup, 
 - **YouTube live upload** requires you to choose the Google OAuth client secret for the channel and complete OAuth consent. Until then the YouTube dependency shows `setup_required` and the upload stage will not claim success.
 - **WhatsApp inbound commands** require explicit approval to install the small Hermes plugin in `packaging/hermes-studio-bridge/` (outbound notifications work without it).
 - **Qwen3-TTS**: only the cached `VoiceDesign` model is used. Voice cloning / custom voice models require additional model downloads and are not enabled.
-- The asset discovery stage uses yt-dlp/search when live; availability depends on the network and source sites.
+- The asset discovery stage uses webpage metadata extraction and Openverse discovery when live; availability and relevance depend on the network and source sites. Failures are reported in `asset_plan.json`; licenses remain `unverified` until reviewed.

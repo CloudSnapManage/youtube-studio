@@ -156,6 +156,32 @@ impl AppPaths {
         self.projects_dir.join(job_id)
     }
 
+    /// Mode-aware namespaces keep simulated test runs physically separate from real production
+    /// artifacts, temp files and project folders.
+    pub fn job_dir_for_mode(&self, job_id: &str, engine_mode: &str) -> PathBuf {
+        if engine_mode == "simulated" {
+            self.artifacts_dir.join("test-runs").join(job_id)
+        } else {
+            self.job_dir(job_id)
+        }
+    }
+
+    pub fn job_tmp_dir_for_mode(&self, job_id: &str, engine_mode: &str) -> PathBuf {
+        if engine_mode == "simulated" {
+            self.tmp_dir.join("jobs").join("test-runs").join(job_id)
+        } else {
+            self.job_tmp_dir(job_id)
+        }
+    }
+
+    pub fn job_project_dir_for_mode(&self, job_id: &str, engine_mode: &str) -> PathBuf {
+        if engine_mode == "simulated" {
+            self.projects_dir.join("test-runs").join(job_id)
+        } else {
+            self.job_project_dir(job_id)
+        }
+    }
+
     pub fn require_inside(&self, path: &Path) -> StudioResult<()> {
         let canon_root = self.data_dir.canonicalize().map_err(StudioError::from)?;
         let canon = path.canonicalize().map_err(StudioError::from)?;

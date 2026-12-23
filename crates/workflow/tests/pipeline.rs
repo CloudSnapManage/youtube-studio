@@ -331,7 +331,7 @@ async fn hermes_down_does_not_block_workflow_and_is_audited() {
     loop {
         let activity = db.list_activity(200, Some(&job.id)).unwrap();
         if activity.iter().any(|a| a.event == "hermes_notify_failed") {
-            assert!(activity.iter().any(|a| a.message.contains("workflow continues")));
+            assert!(activity.iter().any(|a| a.message.contains("delivery failed") && a.message.contains("remains paused")));
             break;
         }
         attempts += 1;
@@ -442,5 +442,122 @@ async fn live_jobs_require_explicit_allowed_opencode_model() {
     db.set_setting("opencode.model", "anthropic/claude-a").unwrap();
     let sim = engine.create_job(simulated_request("Model snapshot check", "autonomous")).unwrap();
     assert_eq!(sim.settings_snapshot["opencode.model"], "anthropic/claude-a");
+    engine.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simulated_jobs_are_isolated_in_test_run_namespaces_and_labeled() {
+    let paths = temp_paths("isolation");
+    let (db, engine) = open_engine(&paths);
+    engine.start().await;
+    let job = engine.create_job(simulated_request("Test run namespace isolation", "autonomous")).unwrap();
+    assert_eq!(job.engine_mode, "simulated");
+    assert_eq!(job.settings_snapshot["test_run"], json!(true));
+    wait_status(&db, &job.id, "waiting_approval", Some("final_publishing_approval"), Duration::from_secs(30));
+
+    let research = db.latest_artifact_by_name(&job.id, "research", "research.json").unwrap().expect("research");
+    assert!(research.path.contains(&format!("artifacts/test-runs/{}", job.id)), "research path was {}", research.path);
+    assert!(!paths.artifacts_dir.join(&job.id).exists(), "simulated job must not write production artifact dir");
+
+    let project_art = db.latest_artifact_by_name(&job.id, "project", "hyperframe_project.json").unwrap().expect("project");
+    let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&project_art.path).unwrap()).unwrap();
+    let project_dir = manifest["project_dir"].as_str().unwrap();
+    assert!(project_dir.contains(&format!("projects/test-runs/{}", job.id)), "project dir was {project_dir}");
+    assert!(!paths.projects_dir.join(&job.id).exists(), "simulated job must not write production project dir");
+    assert!(!paths.tmp_dir.join("jobs").join(&job.id).exists(), "simulated job must not use production tmp dir");
+
+    let narration = db.latest_artifact_by_name(&job.id, "data", "narration_manifest.json").unwrap().expect("narration manifest");
+    let nj: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&narration.path).unwrap()).unwrap();
+    assert_eq!(nj["simulated"], json!(true));
+    assert_eq!(nj["engine_mode"], json!("simulated"));
+    for scene in nj["scenes"].as_array().unwrap() {
+        assert_eq!(scene["generation_config"]["engine_mode"], json!("simulated"));
+    }
+    engine.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_snapshot_pins_operational_config_and_voice_profile() {
+    let paths = temp_paths("snapshot");
+    let (db, engine) = open_engine(&paths);
+    db.set_setting("engine.mode", "simulated").unwrap();
+    db.set_setting("qwen.model", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign").unwrap();
+    db.set_setting("hyperframes.quality", "draft").unwrap();
+    db.set_setting("youtube.visibility", "unlisted").unwrap();
+    let mut persona = db.list_personas().unwrap().into_iter().next().expect("default persona");
+    persona.model = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign".into();
+    persona.speaker_identity = "pinned-test-speaker".into();
+    persona.dialect_accent = "neutral".into();
+    persona.speed = 1.05;
+    persona.seed = Some(42);
+    db.update_persona(&persona).unwrap();
+
+    let job = engine.create_job(simulated_request("Pinned configuration test", "balanced")).unwrap();
+    let snap = job.settings_snapshot.clone();
+    assert_eq!(snap["engine.mode"], json!("simulated"));
+    assert_eq!(snap["qwen.model"], json!("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"));
+    assert_eq!(snap["hyperframes.quality"], json!("draft"));
+    assert_eq!(snap["youtube.visibility"], json!("unlisted"));
+    assert_eq!(snap["test_run"], json!(true));
+    let vp = snap.get("voice_profile").expect("voice profile pinned");
+    assert_eq!(vp["persona_id"], json!(persona.id));
+    assert_eq!(vp["speaker_identity"], json!("pinned-test-speaker"));
+    assert_eq!(vp["speed"], json!(1.05));
+    assert_eq!(vp["seed"], json!(42));
+    assert!(vp["approved_at"].is_string(), "persona must be pinned+approved for production");
+    assert!(vp["approved_by"].is_string());
+    assert!(!vp["model_revision"].as_str().unwrap_or("").is_empty(), "model revision must be resolved");
+
+    // Live global changes after job creation must not alter the job's effective configuration.
+    db.set_setting("qwen.model", "Qwen/SomeOther-Model").unwrap();
+    db.set_setting("hyperframes.quality", "delivery").unwrap();
+    db.set_setting("youtube.visibility", "public").unwrap();
+    let effective = engine.effective_settings(&job);
+    assert_eq!(effective.get("qwen.model").map(String::as_str), Some("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"));
+    assert_eq!(effective.get("hyperframes.quality").map(String::as_str), Some("draft"));
+    assert_eq!(effective.get("youtube.visibility").map(String::as_str), Some("unlisted"));
+    assert_eq!(effective.get("engine.mode").map(String::as_str), Some("simulated"));
+
+    // Editing the persona after job creation must not change the job snapshot.
+    let original_instruct = persona.instruct.clone();
+    persona.speed = 1.5;
+    persona.instruct = "changed after job creation".into();
+    db.update_persona(&persona).unwrap();
+    let fresh = db.require_job(&job.id).unwrap();
+    assert_eq!(fresh.settings_snapshot["voice_profile"]["instruct"].as_str(), Some(original_instruct.as_str()));
+    assert_ne!(fresh.settings_snapshot["voice_profile"]["instruct"].as_str(), Some("changed after job creation"));
+    assert_eq!(fresh.settings_snapshot["voice_profile"]["speed"], json!(1.05));
+    engine.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_notification_keeps_approval_gate_paused() {
+    let paths = temp_paths("notify-paused");
+    let (db, engine) = open_engine(&paths);
+    db.set_setting("hermes.enabled", "true").unwrap();
+    db.set_setting("hermes.bin", "/nonexistent/hermes-binary").unwrap();
+    db.set_setting("hermes.target", "whatsapp:Test User").unwrap();
+    engine.start().await;
+    let job = engine.create_job(simulated_request("Notification failure keeps gate paused", "strict")).unwrap();
+    wait_status(&db, &job.id, "waiting_approval", Some("research_review"), Duration::from_secs(30));
+    for _ in 0..100 {
+        let activity = db.list_activity(200, Some(&job.id)).unwrap();
+        if activity.iter().any(|a| a.event == "hermes_notify_failed") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let activity = db.list_activity(200, Some(&job.id)).unwrap();
+    let fail = activity.iter().find(|a| a.event == "hermes_notify_failed").expect("notification failure logged");
+    assert!(fail.message.contains("remains paused"));
+    assert_eq!(fail.data["delivered"], json!(false));
+    assert_eq!(fail.data["workflow_state_unchanged"], json!(true));
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let after = db.require_job(&job.id).unwrap();
+    assert_eq!(after.status, "waiting_approval");
+    assert_eq!(after.current_stage.as_deref(), Some("research_review"));
+    let stages = db.list_stages(&job.id).unwrap();
+    let research = stages.iter().find(|s| s.stage_id == "research_review").unwrap();
+    assert_eq!(research.state, "awaiting_approval");
     engine.shutdown();
 }

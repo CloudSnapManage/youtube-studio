@@ -219,6 +219,50 @@ CREATE TABLE IF NOT EXISTS system_dependencies (
     checked_at TEXT NOT NULL
 );
 "#,
+),
+(
+    "0002_voice_profiles_hermes_commands",
+    r#"
+ALTER TABLE voice_personas ADD COLUMN provider TEXT NOT NULL DEFAULT 'qwen_tts';
+ALTER TABLE voice_personas ADD COLUMN model TEXT NOT NULL DEFAULT 'Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign';
+ALTER TABLE voice_personas ADD COLUMN model_revision TEXT NOT NULL DEFAULT '';
+ALTER TABLE voice_personas ADD COLUMN speaker_identity TEXT NOT NULL DEFAULT '';
+ALTER TABLE voice_personas ADD COLUMN dialect_accent TEXT NOT NULL DEFAULT '';
+ALTER TABLE voice_personas ADD COLUMN speed REAL NOT NULL DEFAULT 1.0;
+ALTER TABLE voice_personas ADD COLUMN seed INTEGER;
+ALTER TABLE voice_personas ADD COLUMN reference_audio TEXT;
+ALTER TABLE voice_personas ADD COLUMN clone_config TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE voice_personas ADD COLUMN supported_params TEXT NOT NULL DEFAULT '["text","language","instruct"]';
+ALTER TABLE voice_personas ADD COLUMN approved_at TEXT;
+ALTER TABLE voice_personas ADD COLUMN approved_by TEXT;
+ALTER TABLE voice_personas ADD COLUMN reproducibility TEXT NOT NULL DEFAULT 'deterministic_greedy';
+
+CREATE TABLE IF NOT EXISTS hermes_commands (
+    id TEXT PRIMARY KEY,
+    message_id TEXT UNIQUE,
+    sender TEXT NOT NULL,
+    raw_command TEXT NOT NULL,
+    command TEXT NOT NULL,
+    job_id TEXT,
+    stage_id TEXT,
+    actor TEXT,
+    outcome TEXT NOT NULL,
+    reply TEXT NOT NULL,
+    artifact_versions TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hermes_commands_created ON hermes_commands(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_hermes_commands_job ON hermes_commands(job_id, created_at DESC);
+"#,
+),
+(
+    "0003_download_metadata",
+    r#"
+ALTER TABLE downloads ADD COLUMN source TEXT NOT NULL DEFAULT 'user';
+ALTER TABLE downloads ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE downloads ADD COLUMN license TEXT;
+ALTER TABLE downloads ADD COLUMN license_status TEXT;
+"#,
 )];
 
 pub const DEFAULT_SETTINGS: &[(&str, &str)] = &[

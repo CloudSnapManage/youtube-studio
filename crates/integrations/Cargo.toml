@@ -21,3 +21,4 @@ tracing.workspace = true
 libc.workspace = true
 urlencoding.workspace = true
 mime_guess.workspace = true
+regex.workspace = true

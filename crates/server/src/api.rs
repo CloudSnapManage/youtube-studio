@@ -405,7 +405,7 @@ pub async fn list_personas(State(state): State<Arc<AppState>>) -> ApiResult<Json
             v
         })
         .collect();
-    Ok(Json(json!({"personas": view, "supported_parameters": ["text", "language", "instruct"], "capabilities": ["voice_design"]})))
+    Ok(Json(json!({"personas": view, "supported_parameters": ["text", "language", "instruct", "speed", "seed"], "capabilities": ["voice_design", "approved_voice_profile", "per_segment_generation_config"]})))
 }
 
 fn validate_persona_fields(v: &Value) -> StudioResult<(String, String, String, String, Vec<String>, bool)> {
@@ -430,11 +430,85 @@ fn validate_persona_fields(v: &Value) -> StudioResult<(String, String, String, S
     Ok((name, description, language, instruct, tags, is_default))
 }
 
+fn apply_persona_profile_fields(p: &mut VoicePersona, v: &Value) -> StudioResult<()> {
+    if let Some(provider) = body_str(v, "provider") {
+        let provider = provider.trim().to_string();
+        if provider != "qwen_tts" {
+            return Err(StudioError::validation("Only the local qwen_tts provider is supported"));
+        }
+        p.provider = provider;
+    }
+    if let Some(model) = body_str(v, "model") {
+        let model = model.trim().to_string();
+        if model.is_empty() || model.len() > 200 || model.chars().any(|c| c.is_whitespace()) {
+            return Err(StudioError::validation("Voice model ID must be a non-empty Hugging Face model name without whitespace"));
+        }
+        if model != p.model {
+            p.model = model;
+            p.model_revision = qwen::local_model_revision(&p.model).unwrap_or_default();
+            p.approved_at = None;
+            p.approved_by = None;
+        }
+    }
+    if let Some(rev) = body_str(v, "model_revision") {
+        p.model_revision = rev.trim().to_string();
+    }
+    if let Some(s) = body_str(v, "speaker_identity") {
+        p.speaker_identity = s.trim().chars().take(200).collect();
+    }
+    if let Some(s) = body_str(v, "dialect_accent") {
+        p.dialect_accent = s.trim().chars().take(200).collect();
+    }
+    if let Some(speed) = v.get("speed") {
+        let speed = speed.as_f64().ok_or_else(|| StudioError::validation("Voice speed must be a number between 0.5 and 2.0"))?;
+        if !(0.5..=2.0).contains(&speed) || !speed.is_finite() {
+            return Err(StudioError::validation("Voice speed must be between 0.5 and 2.0"));
+        }
+        if (p.speed - speed).abs() > f64::EPSILON {
+            p.speed = speed;
+        }
+    }
+    if let Some(seed) = v.get("seed") {
+        if seed.is_null() {
+            p.seed = None;
+        } else {
+            p.seed = Some(seed.as_i64().ok_or_else(|| StudioError::validation("Voice seed must be an integer or null"))?);
+        }
+    }
+    if let Some(s) = body_str(v, "reference_audio") {
+        let s = s.trim().to_string();
+        p.reference_audio = if s.is_empty() { None } else { Some(s) };
+        p.clone_config = json!({"reference_audio": p.reference_audio});
+    }
+    if let Some(cc) = v.get("clone_config").filter(|c| c.is_object()) {
+        p.clone_config = cc.clone();
+    }
+    if let Some(sp) = v.get("supported_params").filter(|c| c.is_array()) {
+        p.supported_params = sp.clone();
+    }
+    if let Some(r) = body_str(v, "reproducibility") {
+        if !["deterministic_greedy", "best_effort_seeded"].contains(&r.trim()) {
+            return Err(StudioError::validation("reproducibility must be deterministic_greedy or best_effort_seeded"));
+        }
+        p.reproducibility = r.trim().to_string();
+    }
+    if p.model_revision.trim().is_empty() {
+        p.model_revision = qwen::local_model_revision(&p.model).unwrap_or_default();
+    }
+    Ok(())
+}
+
 pub async fn create_persona(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResult<Json<Value>> {
     let v = parse_body(&body);
     let (name, description, language, instruct, tags, is_default) = validate_persona_fields(&v)?;
     let now = now_rfc3339();
-    let persona = VoicePersona {
+    let settings = state.engine.settings();
+    let default_model = settings
+        .get("qwen.model")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign".into());
+    let mut persona = VoicePersona {
         id: new_id("persona"),
         name,
         description,
@@ -447,7 +521,25 @@ pub async fn create_persona(State(state): State<Arc<AppState>>, body: Bytes) -> 
         sample_updated_at: None,
         created_at: now.clone(),
         updated_at: now,
+        provider: "qwen_tts".into(),
+        model: default_model,
+        model_revision: String::new(),
+        speaker_identity: String::new(),
+        dialect_accent: String::new(),
+        speed: 1.0,
+        seed: None,
+        reference_audio: None,
+        clone_config: json!({}),
+        supported_params: json!(["text", "language", "instruct", "speed", "seed"]),
+        approved_at: None,
+        approved_by: None,
+        reproducibility: "deterministic_greedy".into(),
     };
+    apply_persona_profile_fields(&mut persona, &v)?;
+    if v.get("approve").and_then(|x| x.as_bool()).unwrap_or(false) {
+        persona.approved_at = Some(now_rfc3339());
+        persona.approved_by = Some("local-user".into());
+    }
     state.db.insert_persona(&persona)?;
     if is_default {
         for mut p in state.db.list_personas()? {
@@ -476,11 +568,19 @@ pub async fn update_persona(State(state): State<Arc<AppState>>, Path(id): Path<S
         persona.description = d;
     }
     if let Some(l) = body_str(&v, "language").filter(|s| !s.trim().is_empty()) {
+        if l != persona.language {
+            persona.approved_at = None;
+            persona.approved_by = None;
+        }
         persona.language = l;
     }
     if let Some(i) = body_str(&v, "instruct") {
         if i.trim().is_empty() || i.chars().count() > 1200 {
             return Err(StudioError::validation("Voice instruction must be 1-1200 characters").into());
+        }
+        if i.trim() != persona.instruct {
+            persona.approved_at = None;
+            persona.approved_by = None;
         }
         persona.instruct = i.trim().to_string();
     }
@@ -489,6 +589,18 @@ pub async fn update_persona(State(state): State<Arc<AppState>>, Path(id): Path<S
     }
     if let Some(d) = v.get("is_default").and_then(|x| x.as_bool()) {
         persona.is_default = d;
+    }
+    apply_persona_profile_fields(&mut persona, &v)?;
+    if v.get("approve").and_then(|x| x.as_bool()).unwrap_or(false) {
+        if !qwen::model_is_cached(&persona.model) {
+            return Err(StudioError::new("voice_model_unavailable", format!("Voice model '{}' is not available in the local model cache", persona.model)).into());
+        }
+        persona.model_revision = persona.model_revision.clone();
+        if persona.model_revision.is_empty() {
+            persona.model_revision = qwen::local_model_revision(&persona.model).unwrap_or_default();
+        }
+        persona.approved_at = Some(now_rfc3339());
+        persona.approved_by = Some(body_str(&v, "approved_by").unwrap_or_else(|| "local-user".into()));
     }
     persona.updated_at = now_rfc3339();
     state.db.update_persona(&persona)?;
@@ -501,7 +613,28 @@ pub async fn update_persona(State(state): State<Arc<AppState>>, Path(id): Path<S
             }
         }
     }
-    log(&state, None, "info", "persona_updated", &format!("Voice persona '{}' updated", persona.name), json!({"persona_id": persona.id}));
+    log(&state, None, "info", "persona_updated", &format!("Voice persona '{}' updated", persona.name), json!({"persona_id": persona.id, "approved": persona.approved_at.is_some()}));
+    Ok(Json(json!({"persona": persona})))
+}
+
+pub async fn approve_persona(State(state): State<Arc<AppState>>, Path(id): Path<String>, body: Bytes) -> ApiResult<Json<Value>> {
+    let v = parse_body(&body);
+    let mut persona = state.db.get_persona(&id)?.ok_or_else(|| StudioError::not_found("voice persona"))?;
+    if persona.model.trim().is_empty() {
+        return Err(StudioError::validation("Voice persona has no pinned model").into());
+    }
+    if !qwen::model_is_cached(&persona.model) {
+        return Err(StudioError::new("voice_model_unavailable", format!("Voice model '{}' is not available in the local model cache", persona.model)).into());
+    }
+    if persona.model_revision.trim().is_empty() {
+        persona.model_revision = qwen::local_model_revision(&persona.model).unwrap_or_default();
+    }
+    let now = now_rfc3339();
+    persona.approved_at = Some(now.clone());
+    persona.approved_by = Some(body_str(&v, "approved_by").unwrap_or_else(|| "local-user".into()));
+    persona.updated_at = now;
+    state.db.update_persona(&persona)?;
+    log(&state, None, "info", "persona_approved", &format!("Voice profile '{}' approved and pinned to model {} ({})", persona.name, persona.model, persona.model_revision), json!({"persona_id": persona.id, "model": persona.model, "model_revision": persona.model_revision}));
     Ok(Json(json!({"persona": persona})))
 }
 
@@ -544,6 +677,19 @@ pub async fn duplicate_persona(State(state): State<Arc<AppState>>, Path(id): Pat
         sample_updated_at: None,
         created_at: now.clone(),
         updated_at: now,
+        provider: src.provider.clone(),
+        model: src.model.clone(),
+        model_revision: src.model_revision.clone(),
+        speaker_identity: src.speaker_identity.clone(),
+        dialect_accent: src.dialect_accent.clone(),
+        speed: src.speed,
+        seed: src.seed,
+        reference_audio: src.reference_audio.clone(),
+        clone_config: src.clone_config.clone(),
+        supported_params: src.supported_params.clone(),
+        approved_at: None,
+        approved_by: None,
+        reproducibility: src.reproducibility.clone(),
     };
     state.db.insert_persona(&persona)?;
     log(&state, None, "info", "persona_duplicated", &format!("Voice persona '{}' duplicated", src.name), json!({"persona_id": persona.id, "source_id": id}));
@@ -560,10 +706,26 @@ pub async fn persona_sample(State(state): State<Arc<AppState>>, Path(id): Path<S
         return Err(StudioError::validation("Sample text must be 600 characters or fewer").into());
     }
     let settings = state.engine.settings();
+    let mut profile = persona.profile();
+    if profile.model_revision.trim().is_empty() {
+        profile.model_revision = qwen::local_model_revision(&profile.model).unwrap_or_default();
+        persona.model_revision = profile.model_revision.clone();
+    }
+    // Samples are generated with the persona's own pinned profile, but verify it matches the
+    // configured qwen.model through a scoped settings copy so sample generation never silently
+    // switches models either.
+    let mut effective = settings.clone();
+    effective.insert("qwen.model".into(), profile.model.clone());
     let out_dir = state.paths.tmp_dir.join("samples").join(format!("{}-{}", id, new_id("run")));
     std::fs::create_dir_all(&out_dir)?;
-    log(&state, None, "info", "persona_sample_started", &format!("Generating Qwen3-TTS sample for '{}'", persona.name), json!({"persona_id": id}));
-    let result = qwen::synthesize_sample(&state.paths, &settings, &persona.language, &persona.instruct, &text, &out_dir).await?;
+    log(&state, None, "info", "persona_sample_started", &format!("Generating Qwen3-TTS sample for '{}'", persona.name), json!({"persona_id": id, "model": profile.model}));
+    let result = match qwen::synthesize_sample_with_profile(&state.paths, &effective, &profile, &text, &out_dir).await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&out_dir);
+            return Err(e.into());
+        }
+    };
     let produced = result.files.first().ok_or_else(|| StudioError::new("tts_empty_output", "Qwen TTS returned no sample file").retryable(true))?;
     let target = state.paths.samples_dir.join(format!("{}.wav", id));
     if target.exists() {
@@ -571,13 +733,15 @@ pub async fn persona_sample(State(state): State<Arc<AppState>>, Path(id): Path<S
     }
     std::fs::copy(&produced.path, &target)?;
     let _ = std::fs::remove_dir_all(&out_dir);
+    let now = now_rfc3339();
     persona.sample_path = Some(target.to_string_lossy().to_string());
-    persona.sample_text = Some(text);
-    persona.sample_updated_at = Some(now_rfc3339());
-    persona.updated_at = now_rfc3339();
+    persona.sample_text = Some(text.clone());
+    persona.sample_updated_at = Some(now.clone());
+    persona.updated_at = now;
+    let gen_cfg = produced.generation_config.clone();
     state.db.update_persona(&persona)?;
-    log(&state, None, "info", "persona_sample_ready", &format!("Sample for '{}' generated in {:.1}s", persona.name, result.seconds), json!({"persona_id": id}));
-    Ok(Json(json!({"persona": persona, "seconds": result.seconds, "sample_rate": result.sample_rate, "engine": "Qwen3-TTS VoiceDesign"})))
+    log(&state, None, "info", "persona_sample_ready", &format!("Sample for '{}' generated in {:.1}s", persona.name, result.seconds), json!({"persona_id": id, "model": result.model, "model_revision": result.model_revision, "generation_config": gen_cfg}));
+    Ok(Json(json!({"persona": persona, "seconds": result.seconds, "sample_rate": result.sample_rate, "engine": "Qwen3-TTS VoiceDesign", "model": result.model, "model_revision": result.model_revision, "generation_config": gen_cfg})))
 }
 
 pub async fn persona_sample_file(State(state): State<Arc<AppState>>, Path(id): Path<String>, headers: HeaderMap) -> ApiResult<Response> {
@@ -711,6 +875,48 @@ fn validate_setting(key: &str, value: &str) -> StudioResult<()> {
         "opencode.allowed_models" => {
             opencode::normalize_model_list(v).map_err(|e| err(&e.message))?;
         }
+        "qwen.model" => {
+            if v.is_empty() || v.len() > 200 || v.contains("..") || v.chars().any(|c| c.is_whitespace() || c.is_control()) || !v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')) {
+                return Err(err("must be a Hugging Face model id such as Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"));
+            }
+        }
+        "qwen.device" => {
+            let valid = v == "cpu" || v == "mps" || v == "cuda" || v.strip_prefix("cuda:").map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).unwrap_or(false);
+            if !valid { return Err(err("must be cpu, cuda, cuda:N, or mps")); }
+        }
+        "qwen.python" => {
+            let path = std::path::Path::new(v);
+            if v.is_empty() || v.chars().any(|c| c.is_control()) || !path.is_file() {
+                return Err(err("must be the path to an existing Qwen3-TTS Python interpreter"));
+            }
+        }
+        "qwen.dtype" => {
+            if !["bfloat16", "float16", "float32"].contains(&v) { return Err(err("must be bfloat16, float16, or float32")); }
+        }
+        "hermes.bin" => {
+            if v.is_empty() || v.len() > 300 || v.chars().any(|c| c.is_control()) { return Err(err("must be a non-empty executable name or path")); }
+        }
+        "hermes.target" => {
+            if !v.is_empty() {
+                let ok = v.len() <= 200 && !v.chars().any(|c| c.is_whitespace() || c.is_control()) && v.split_once(':').map(|(p, n)| !p.is_empty() && !n.is_empty()).unwrap_or(false);
+                if !ok { return Err(err("must be a platform:target value such as whatsapp:Name (no spaces)")); }
+            }
+        }
+        "hermes.allowed_senders" => {
+            if v.len() > 1000 || v.chars().any(|c| c.is_control()) {
+                return Err(err("must be a comma-separated list of exact sender ids without control characters"));
+            }
+            for token in v.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                if token.len() > 200 || token.chars().any(|c| c.is_whitespace()) {
+                    return Err(err("each sender entry must be a single exact id without spaces"));
+                }
+            }
+        }
+        "sensitive.keywords" => {
+            if v.len() > 4000 || v.chars().any(|c| c.is_control()) {
+                return Err(err("must be a comma-separated keyword list"));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -726,7 +932,7 @@ pub async fn get_settings(State(state): State<Arc<AppState>>) -> ApiResult<Json<
         "settings": map,
         "youtube_status": yt,
         "resources": resources,
-        "hermes_installed": system::run_capture("hermes", &["--version"], 5).await.map(|(ok, _, _)| ok).unwrap_or(false),
+        "hermes_capabilities": hermes::inspect_capabilities(map.get("hermes.bin").map(String::as_str).unwrap_or("hermes")).await,
     })))
 }
 
@@ -808,15 +1014,16 @@ pub async fn diagnostics(State(state): State<Arc<AppState>>) -> ApiResult<Json<V
     let yt = youtube::oauth_status(&state.paths, settings.get("youtube.client_secret_path").map(|s| s.as_str()).unwrap_or(""));
     let resources = system::read_resources_with_gpu(&state.paths).await;
     let opencode_models: Vec<String> = opencode::OpenCodeClient::list_models().await.unwrap_or_default();
-    let hermes_targets = match settings.get("hermes.bin").map(|s| s.as_str()).unwrap_or("hermes") {
-        bin => hermes::list_targets(bin).await.unwrap_or_default(),
-    };
+    let hermes_bin = settings.get("hermes.bin").map(|s| s.as_str()).unwrap_or("hermes");
+    let hermes_targets = hermes::list_targets(hermes_bin).await.unwrap_or_default();
+    let hermes_capabilities = hermes::inspect_capabilities(hermes_bin).await;
     Ok(Json(json!({
         "dependencies": deps,
         "resources": resources,
         "youtube_status": yt,
         "opencode_models": opencode_models,
         "hermes_targets": hermes_targets,
+        "hermes_capabilities": hermes_capabilities,
         "paths": {
             "data_dir": state.paths.data_dir,
             "db_path": state.paths.db_path,
@@ -937,34 +1144,53 @@ pub async fn hermes_test(State(state): State<Arc<AppState>>, body: Bytes) -> Api
     Ok(Json(json!({"sent": true, "target": target, "response": resp})))
 }
 
+fn normalize_sender(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+
 fn sender_allowed(settings: &HashMap<String, String>, sender: &str) -> bool {
-    let sender_norm = sender.trim().to_lowercase();
-    if sender_norm.is_empty() {
+    let sender_norm = normalize_sender(sender);
+    if sender_norm.is_empty() || sender_norm.len() > 200 || sender_norm.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
     let allowed = settings.get("hermes.allowed_senders").cloned().unwrap_or_default();
-    let mut entries: Vec<String> = allowed.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+    let mut entries: Vec<String> = allowed.split(',').map(|s| normalize_sender(s)).filter(|s| !s.is_empty()).collect();
     if let Some(t) = settings.get("hermes.target") {
-        let t = t.trim().to_lowercase();
+        let t = normalize_sender(t);
         if !t.is_empty() {
             entries.push(t.clone());
-            // Allow matching the bare display name as well as the full target.
-            if let Some((_, name)) = t.split_once(':') {
-                entries.push(name.to_string());
+            if let Some((platform, name)) = t.split_once(':') {
+                if !platform.is_empty() && !name.is_empty() {
+                    entries.push(name.to_string());
+                }
             }
         }
     }
-    entries.iter().any(|e| {
-        e == &sender_norm
-            || sender_norm.contains(e.as_str())
-            || sender_norm.split_once(':').map(|(_, n)| n == e).unwrap_or(false)
-            || sender_norm.split('@').next() == Some(e.as_str())
-    })
+    let candidate_forms: Vec<String> = {
+        let mut v = vec![sender_norm.clone()];
+        if !sender_norm.contains(':') {
+            v.push(format!("whatsapp:{sender_norm}"));
+        } else if let Some((_, name)) = sender_norm.split_once(':') {
+            if !name.is_empty() {
+                v.push(name.to_string());
+            }
+        }
+        v
+    };
+    // Exact normalized matches only — never substring matching.
+    entries.iter().any(|e| candidate_forms.iter().any(|c| c == e))
 }
 
 fn find_job_by_short(state: &AppState, short: &str) -> StudioResult<Job> {
+    let needle = short.trim().trim_start_matches('#').to_lowercase();
+    if needle.is_empty() {
+        return Err(StudioError::validation("Job id is required"));
+    }
     let jobs = state.db.list_jobs(false)?;
-    let matches: Vec<Job> = jobs.into_iter().filter(|j| short_id(&j.id) == short.to_lowercase() || j.id == short).collect();
+    let matches: Vec<Job> = jobs
+        .into_iter()
+        .filter(|j| short_id(&j.id) == needle || j.id.to_lowercase() == needle)
+        .collect();
     match matches.len() {
         0 => Err(StudioError::not_found("job")),
         1 => Ok(matches.into_iter().next().unwrap()),
@@ -972,99 +1198,370 @@ fn find_job_by_short(state: &AppState, short: &str) -> StudioResult<Job> {
     }
 }
 
+fn parse_command_stage(token: &str) -> Option<StageId> {
+    let t = token.trim().trim_end_matches(':').to_lowercase();
+    match t.as_str() {
+        "research" | "research_review" => Some(StageId::ResearchReview),
+        "script" | "script_review" => Some(StageId::ScriptReview),
+        "sample" | "sample_review" | "voice" | "voice_sample" => Some(StageId::SampleReview),
+        "narration" | "narration_review" | "audio" => Some(StageId::NarrationReview),
+        "assets" | "asset" | "asset_review" | "asset_discovery" | "asset_acquisition" => Some(StageId::AssetReview),
+        "render" | "render_review" | "video" => Some(StageId::RenderReview),
+        "publishing" | "publishing_review" | "publish" | "metadata" => Some(StageId::PublishingReview),
+        "final" | "final_publishing" | "final_publishing_approval" | "final_approval" | "upload" => Some(StageId::FinalPublishingApproval),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HermesVerb {
+    Status,
+    Approve,
+    Reject,
+    Feedback,
+}
+
+#[derive(Debug)]
+struct ParsedHermesCommand {
+    verb: HermesVerb,
+    command: String,
+    job: Option<String>,
+    stage: Option<StageId>,
+    payload: String,
+}
+
+fn split_first_token(s: &str) -> (&str, &str) {
+    let trimmed = s.trim_start();
+    match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim_start()),
+        None => (trimmed, ""),
+    }
+}
+
+fn validate_job_token(token: &str) -> Result<String, String> {
+    let t = token.trim().trim_start_matches('#');
+    if t.is_empty() || t.len() > 120 || !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '#')) {
+        return Err("Job id must contain only letters, digits, '_' or '-'".into());
+    }
+    Ok(t.to_string())
+}
+
+fn parse_hermes_command(text: &str) -> Result<ParsedHermesCommand, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Empty command".into());
+    }
+    if trimmed.chars().count() > 4000 {
+        return Err("Command is too long".into());
+    }
+    let (head_raw, rest) = split_first_token(trimmed);
+    let head = head_raw.to_uppercase();
+    match head.as_str() {
+        "STATUS" | "JOBS" | "LIST" => {
+            if !rest.is_empty() {
+                return Err("Usage: STATUS (no arguments)".into());
+            }
+            Ok(ParsedHermesCommand { verb: HermesVerb::Status, command: head.to_lowercase(), job: None, stage: None, payload: String::new() })
+        }
+        "APPROVE" | "REJECT" | "FEEDBACK" => {
+            let verb = match head.as_str() {
+                "APPROVE" => HermesVerb::Approve,
+                "REJECT" => HermesVerb::Reject,
+                _ => HermesVerb::Feedback,
+            };
+            if rest.is_empty() {
+                return Err(format!(
+                    "Usage: {}",
+                    match verb {
+                        HermesVerb::Approve => "APPROVE [job-short-id] <stage>",
+                        HermesVerb::Reject => "REJECT [job-short-id] <stage> [reason]",
+                        HermesVerb::Feedback => "FEEDBACK [job-short-id] <stage>: <feedback>",
+                        HermesVerb::Status => "STATUS",
+                    }
+                ));
+            }
+            let (first, after_first) = split_first_token(rest);
+            let first_clean = first.trim_end_matches(':');
+            let (job, stage, after_stage) = if let Some(s) = parse_command_stage(first_clean) {
+                (None, s, after_first)
+            } else {
+                // Optional leading job short/full id, then a required stage.
+                if after_first.is_empty() {
+                    return Err(format!(
+                        "Unknown command or stage '{}'. Use STATUS, APPROVE [job] <stage>, REJECT [job] <stage> [reason], or FEEDBACK [job] <stage>: <feedback>.",
+                        first
+                    ));
+                }
+                let job = validate_job_token(first)?;
+                let (second, after_second) = split_first_token(after_first);
+                let second_clean = second.trim_end_matches(':');
+                match parse_command_stage(second_clean) {
+                    Some(s) => (Some(job), s, after_second),
+                    None => {
+                        return Err(format!(
+                            "Unknown stage '{}'. Use research, script, sample, narration, assets, render, publishing, or final.",
+                            second_clean
+                        ))
+                    }
+                }
+            };
+            let payload = after_stage.trim().strip_prefix(':').unwrap_or(after_stage.trim()).trim().to_string();
+            match verb {
+                HermesVerb::Approve => {
+                    if !payload.is_empty() {
+                        return Err("APPROVE takes only an optional job id and a stage; use FEEDBACK <stage>: <notes> to request changes".into());
+                    }
+                }
+                HermesVerb::Reject => {
+                    if payload.chars().count() > 2000 {
+                        return Err("Rejection reason is too long (2000 characters max)".into());
+                    }
+                }
+                HermesVerb::Feedback => {
+                    if payload.is_empty() {
+                        return Err("FEEDBACK requires non-empty feedback after the stage (for example: FEEDBACK research: tighten the claims)".into());
+                    }
+                    if payload.chars().count() > 4000 {
+                        return Err("Feedback is too long (4000 characters max)".into());
+                    }
+                }
+                HermesVerb::Status => unreachable!(),
+            }
+            Ok(ParsedHermesCommand { verb, command: head.to_lowercase(), job, stage: Some(stage), payload })
+        }
+        _ => Err("Unknown studio command. Supported: STATUS, JOBS, LIST, APPROVE [job] <stage>, REJECT [job] <stage> [reason], FEEDBACK [job] <stage>: <feedback>.".into()),
+    }
+}
+
+fn current_pending_approval_stage(state: &AppState, job: &Job) -> StudioResult<Option<JobStage>> {
+    let stages = state.db.list_stages(&job.id)?;
+    Ok(stages.into_iter().find(|s| s.state == "awaiting_approval"))
+}
+
+fn resolve_command_job(state: &AppState, parsed: &ParsedHermesCommand, stage: StageId) -> Result<Job, String> {
+    if let Some(job_token) = &parsed.job {
+        return find_job_by_short(state, job_token).map_err(|e| format!("Job not found: {}", e.message));
+    }
+    let jobs = state.db.list_jobs(false).map_err(|e| e.message)?;
+    let mut matches: Vec<Job> = Vec::new();
+    for job in jobs {
+        if let Ok(stages) = state.db.list_stages(&job.id) {
+            if stages.iter().any(|s| s.stage_id == stage.id() && s.state == "awaiting_approval") {
+                matches.push(job);
+            }
+        }
+    }
+    match matches.len() {
+        0 => Err(format!("No job is waiting for {} approval right now. Include a job id if you meant another stage.", stage.label())),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        n => Err(format!("{} jobs are waiting for {} approval; include the job short id. None was changed.", n, stage.label())),
+    }
+}
+
+fn human_approval_required_for_job(settings: &HashMap<String, String>, job: &Job, stage_id: StageId) -> bool {
+    let asset_review_human = settings.get("approval.asset_review_human").map(|s| s == "true").unwrap_or(false);
+    let manual_edit_enabled = settings.get("approval.manual_edit_enabled").map(|s| s != "false").unwrap_or(true);
+    matches!(
+        human_requirement(stage_id, job.profile(), job.sensitive, asset_review_human, manual_edit_enabled),
+        HumanRequirement::Human | HumanRequirement::AlwaysHuman
+    )
+}
+
+async fn execute_hermes_command(state: &Arc<AppState>, settings: &HashMap<String, String>, sender: &str, text: &str) -> (String, String, Option<String>, Option<String>, String, Value) {
+    let parsed = match parse_hermes_command(text) {
+        Ok(p) => p,
+        Err(msg) => return (msg, "invalid".into(), None, None, "rejected_malformed".into(), json!([])),
+    };
+    if parsed.verb == HermesVerb::Status {
+        let jobs = match state.db.list_jobs(false) {
+            Ok(j) => j,
+            Err(e) => return (format!("Could not list jobs: {}", e.message), parsed.command, None, None, "error".into(), json!([])),
+        };
+        if jobs.is_empty() {
+            return ("No active jobs.".to_string(), parsed.command, None, None, "ok".into(), json!([]));
+        }
+        let mut lines = vec!["Studio jobs:".to_string()];
+        for j in jobs.iter().take(10) {
+            let pending = current_pending_approval_stage(state, j).ok().flatten().map(|s| format!(" (awaiting {})", s.stage_id)).unwrap_or_default();
+            lines.push(format!(
+                "• {} — {} — {}{} — {} ({}%){}",
+                short_id(&j.id),
+                j.display_title(),
+                j.status,
+                pending,
+                j.engine_mode,
+                (j.progress * 100.0) as u32,
+                if j.engine_mode == "simulated" { " [TEST RUN]" } else { "" },
+            ));
+        }
+        return (lines.join("\n"), parsed.command, None, None, "ok".into(), json!([]));
+    }
+    let Some(requested_stage) = parsed.stage else {
+        return ("A stage is required".into(), parsed.command, None, None, "rejected_malformed".into(), json!([]));
+    };
+    let job = match resolve_command_job(state, &parsed, requested_stage) {
+        Ok(j) => j,
+        Err(msg) => return (msg, parsed.command, parsed.job.clone(), Some(requested_stage.id().to_string()), "rejected_not_waiting".into(), json!([])),
+    };
+    let job_id = Some(job.id.clone());
+    let stage_opt = Some(requested_stage.id().to_string());
+    if job.archived {
+        return ("Archived jobs cannot be approved, rejected or changed.".into(), parsed.command, job_id, stage_opt, "rejected_archived".into(), json!([]));
+    }
+    let pending = match current_pending_approval_stage(state, &job) {
+        Ok(Some(s)) => s,
+        Ok(None) => return (format!("Job {} is not waiting for approval right now.", short_id(&job.id)), parsed.command, job_id, stage_opt, "rejected_not_waiting".into(), json!([])),
+        Err(e) => return (format!("Could not load workflow state: {}", e.message), parsed.command, job_id, stage_opt, "error".into(), json!([])),
+    };
+    if pending.stage_id != requested_stage.id() {
+        return (
+            format!(
+                "Job {} is waiting for {} ({}), not {}. No action was taken.",
+                short_id(&job.id),
+                pending.stage_id,
+                StageId::parse(&pending.stage_id).map(|s| s.label()).unwrap_or("approval"),
+                requested_stage.label()
+            ),
+            parsed.command,
+            job_id,
+            stage_opt,
+            "rejected_wrong_stage".into(),
+            json!([]),
+        );
+    }
+    let requested_is_approval = requested_stage.is_review() || requested_stage == StageId::FinalPublishingApproval;
+    if !requested_is_approval {
+        return ("That stage is not an approval stage.".into(), parsed.command, job_id, stage_opt, "rejected_not_approval_stage".into(), json!([]));
+    }
+    if !human_approval_required_for_job(settings, &job, requested_stage) {
+        return ("That stage is not configured to require human approval.".into(), parsed.command, job_id, stage_opt, "rejected_no_human_gate".into(), json!([]));
+    }
+    let bound_items = studio_workflow::approval::collect_bound_items(&state.db, &job.id, requested_stage).unwrap_or_default();
+    if bound_items.is_empty() || !studio_workflow::approval::bound_items_are_current(&state.db, &json!(bound_items)) {
+        return (
+            format!("The artifact versions for {} approval are missing or stale; nothing was changed. Open the studio and retry the stage.", requested_stage.label()),
+            parsed.command,
+            job_id,
+            stage_opt,
+            "rejected_stale_approval".into(),
+            json!([]),
+        );
+    }
+    let artifact_versions = json!(bound_items);
+    let actor = if sender.trim().to_lowercase().starts_with("whatsapp:") {
+        format!("whatsapp:{}", sender.trim().split_once(':').map(|(_, n)| n).unwrap_or(sender.trim()))
+    } else {
+        format!("whatsapp:{}", sender.trim())
+    };
+    let result = match parsed.verb {
+        HermesVerb::Approve => match state.engine.approve_stage(&job.id, &pending.stage_id, &actor, None).await {
+            Ok(_) => return (format!("✅ APPROVED {} for job {} by {}.", pending.stage_id, short_id(&job.id), actor), parsed.command, job_id, stage_opt, "approved".into(), artifact_versions),
+            Err(e) => (format!("Could not approve: [{}] {}", e.code, e.message), parsed.command, job_id, stage_opt, format!("rejected_{}", e.code), json!([])),
+        },
+        HermesVerb::Reject => {
+            let fb = if parsed.payload.trim().is_empty() { "Rejected via WhatsApp".to_string() } else { parsed.payload.trim().to_string() };
+            match state.engine.reject_stage(&job.id, &pending.stage_id, &actor, Some(fb)).await {
+                Ok(_) => return (format!("⛔ REJECTED {} for job {}.", pending.stage_id, short_id(&job.id)), parsed.command, job_id, stage_opt, "rejected".into(), artifact_versions),
+                Err(e) => (format!("Could not reject: [{}] {}", e.code, e.message), parsed.command, job_id, stage_opt, format!("rejected_{}", e.code), json!([])),
+            }
+        }
+        HermesVerb::Feedback => match state.engine.request_changes(&job.id, &pending.stage_id, &actor, &parsed.payload).await {
+            Ok(_) => return (format!("✏️ FEEDBACK recorded for {} on job {}; regenerating from the earlier stage.", pending.stage_id, short_id(&job.id)), parsed.command, job_id, stage_opt, "feedback_requested".into(), artifact_versions),
+            Err(e) => (format!("Could not request changes: [{}] {}", e.code, e.message), parsed.command, job_id, stage_opt, format!("rejected_{}", e.code), json!([])),
+        },
+        HermesVerb::Status => unreachable!(),
+    };
+    (result.0, result.1, result.2, result.3, result.4, result.5)
+}
+
 /// Inbound transport endpoint. The daemon never connects to WhatsApp itself; a small user-approved
-/// Hermes plugin forwards allowlisted inbound messages here. Requests from non-allowlisted senders
-/// are rejected and audited.
+/// Hermes plugin forwards deterministic commands here. Commands never invoke Hermes' LLM, OpenCode,
+/// or any workflow mutation outside the validated Rust workflow engine.
 pub async fn hermes_inbound(State(state): State<Arc<AppState>>, body: Bytes) -> ApiResult<Json<Value>> {
     let v = parse_body(&body);
     let sender = body_str(&v, "sender").or_else(|| body_str(&v, "from")).unwrap_or_default();
     let message = body_str(&v, "message").or_else(|| body_str(&v, "text")).unwrap_or_default();
+    let message_id = body_str(&v, "message_id").filter(|m| !m.trim().is_empty() && m.chars().count() <= 200);
     let settings = state.engine.settings();
+    let now = now_rfc3339();
+    let record_command = |command_record: HermesCommandRecord| -> StudioResult<()> {
+        state.db.insert_hermes_command(&command_record)
+    };
     if !sender_allowed(&settings, &sender) {
-        log(&state, None, "warn", "hermes_inbound_rejected", &format!("Rejected inbound Hermes message from non-allowlisted sender '{sender}'"), json!({"sender": sender}));
+        let reply = "Not authorized: this sender is not on the studio allowlist. No workflow was changed.";
+        let msg_short: String = message.chars().take(200).collect();
+        let _ = record_command(HermesCommandRecord {
+            id: new_id("hcmd"),
+            message_id: message_id.clone(),
+            sender: sender.chars().take(200).collect(),
+            raw_command: msg_short.clone(),
+            command: "unauthorized".into(),
+            job_id: None,
+            stage_id: None,
+            actor: None,
+            outcome: "rejected_unauthorized".into(),
+            reply: reply.into(),
+            artifact_versions: json!([]),
+            created_at: now,
+        });
+        log(&state, None, "warn", "hermes_inbound_rejected", &format!("Rejected inbound Hermes message from non-allowlisted sender '{}'", sender.chars().take(120).collect::<String>()), json!({"sender": sender.chars().take(120).collect::<String>(), "outcome": "rejected_unauthorized"}));
         return Err(StudioError::new("hermes_sender_not_allowed", "Sender is not on the studio allowlist").into());
     }
-    let text = message.trim();
-    let lower = text.to_lowercase();
-    let reply = if lower == "status" || lower == "jobs" || lower == "list" {
-        let jobs = state.db.list_jobs(false)?;
-        if jobs.is_empty() {
-            "No active jobs.".to_string()
-        } else {
-            let mut lines = vec!["Studio jobs:".to_string()];
-            for j in jobs.iter().take(10) {
-                lines.push(format!("• {} — {} — {} ({}%)", short_id(&j.id), j.display_title(), j.status, (j.progress * 100.0) as u32));
-            }
-            lines.join("\n")
+    if let Some(mid) = &message_id {
+        if let Some(existing) = state.db.find_hermes_command_by_message_id(mid)? {
+            log(&state, existing.job_id.as_deref(), "info", "hermes_command_duplicate", &format!("Duplicate inbound Hermes message {} ignored; returned recorded reply", mid), json!({"message_id": mid, "outcome": existing.outcome}));
+            return Ok(Json(json!({"ok": true, "duplicate": true, "reply": existing.reply, "outcome": existing.outcome, "job_id": existing.job_id, "stage_id": existing.stage_id})));
         }
-    } else if lower.starts_with("approve ") || lower.starts_with("reject ") {
-        let approve = lower.starts_with("approve ");
-        let parts: Vec<&str> = text.split_whitespace().collect();
-        if parts.len() < 2 {
-            "Usage: approve <job-short-id> [stage] or reject <job-short-id> [reason]".to_string()
-        } else {
-            match find_job_by_short(&state, parts[1].trim_start_matches('#')) {
-                Ok(job) => {
-                    let stages = state.db.list_stages(&job.id)?;
-                    let awaiting = stages.iter().find(|s| s.state == "awaiting_approval").cloned();
-                    let wanted_stage = parts.get(2).map(|s| s.to_string());
-                    let target_stage = match (&awaiting, &wanted_stage) {
-                        (Some(a), Some(w)) if StageId::parse(w).map(|x| x.id() == a.stage_id).unwrap_or(false) => Some(a.stage_id.clone()),
-                        (Some(a), _) => Some(a.stage_id.clone()),
-                        _ => None,
-                    };
-                    match target_stage {
-                        Some(stage_id) => {
-                            let actor = format!("whatsapp:{sender}");
-                            if approve {
-                                match state.engine.approve_stage(&job.id, &stage_id, &actor, None).await {
-                                    Ok(_) => format!("✅ Approved {} for job {} as {}.", stage_id, short_id(&job.id), actor),
-                                    Err(e) => format!("Could not approve: [{}] {}", e.code, e.message),
-                                }
-                            } else {
-                                let reason: String = parts[2..].join(" ");
-                                let fb = if reason.is_empty() || StageId::parse(&reason).is_some() { "Rejected via WhatsApp".to_string() } else { reason };
-                                match state.engine.reject_stage(&job.id, &stage_id, &actor, Some(fb)).await {
-                                    Ok(_) => format!("⛔ Rejected {} for job {}.", stage_id, short_id(&job.id)),
-                                    Err(e) => format!("Could not reject: [{}] {}", e.code, e.message),
-                                }
-                            }
-                        }
-                        None => format!("Job {} is not waiting for approval right now.", short_id(&job.id)),
-                    }
-                }
-                Err(e) => format!("Job not found: {}", e.message),
-            }
-        }
-    } else if lower.starts_with("changes ") {
-        let parts: Vec<&str> = text.splitn(3, ' ').collect();
-        if parts.len() < 3 {
-            "Usage: changes <job-short-id> <feedback>".to_string()
-        } else {
-            match find_job_by_short(&state, parts[1].trim_start_matches('#')) {
-                Ok(job) => {
-                    let stages = state.db.list_stages(&job.id)?;
-                    match stages.iter().find(|s| s.state == "awaiting_approval") {
-                        Some(st) => match state.engine.request_changes(&job.id, &st.stage_id, &format!("whatsapp:{sender}"), parts[2]).await {
-                            Ok(_) => format!("✏️ Changes requested for {} on job {}.", st.stage_id, short_id(&job.id)),
-                            Err(e) => format!("Could not request changes: [{}] {}", e.code, e.message),
-                        },
-                        None => format!("Job {} is not waiting for approval right now.", short_id(&job.id)),
-                    }
-                }
-                Err(e) => format!("Job not found: {}", e.message),
-            }
-        }
-    } else {
-        "Studio commands:\nstatus — list jobs\napprove <job-id> [stage]\nreject <job-id> [reason]\nchanges <job-id> <feedback>\nNote: final publishing approval can also be granted with `approve <job-id>` while that stage is waiting.".to_string()
-    };
-    log(&state, None, "info", "hermes_inbound_processed", &format!("Inbound Hermes command from {sender}: {}", text.chars().take(120).collect::<String>()), json!({"sender": sender}));
-    let bin = settings.get("hermes.bin").cloned().unwrap_or_else(|| "hermes".into());
-    let target = body_str(&v, "reply_to").unwrap_or_else(|| sender.clone());
-    if settings.get("hermes.enabled").map(|s| s == "true").unwrap_or(false) && !target.is_empty() {
-        let _ = hermes::send_message(&bin, &target, &reply).await;
     }
-    Ok(Json(json!({"ok": true, "reply": reply})))
+    let text = message.trim().to_string();
+    let (reply, command, job_id, stage_id, outcome, artifact_versions) = execute_hermes_command(&state, &settings, &sender, &text).await;
+    let _ = record_command(HermesCommandRecord {
+        id: new_id("hcmd"),
+        message_id: message_id.clone(),
+        sender: sender.chars().take(200).collect(),
+        raw_command: text.chars().take(2000).collect(),
+        command,
+        job_id: job_id.clone(),
+        stage_id: stage_id.clone(),
+        actor: Some(if sender.trim().to_lowercase().starts_with("whatsapp:") {
+            format!("whatsapp:{}", sender.trim().split_once(':').map(|(_, n)| n).unwrap_or(sender.trim()))
+        } else {
+            format!("whatsapp:{}", sender.trim())
+        }),
+        outcome: outcome.clone(),
+        reply: reply.clone(),
+        artifact_versions,
+        created_at: now,
+    });
+    log(
+        &state,
+        job_id.as_deref(),
+        if outcome.starts_with("rejected") || outcome == "error" || outcome == "invalid" { "warn" } else { "info" },
+        "hermes_inbound_processed",
+        &format!("Inbound Hermes command from {}: {} => {}", sender.chars().take(80).collect::<String>(), text.chars().take(120).collect::<String>(), outcome),
+        json!({"sender": sender.chars().take(120).collect::<String>(), "command": outcome, "job_id": job_id, "stage_id": stage_id}),
+    );
+    // Only send an explicit reply via Hermes when the caller supplied a non-empty reply_to.
+    // The bridge plugin leaves reply_to empty and delivers the returned `reply` itself, avoiding
+    // duplicate messages. Never fall back to echoing to the sender address.
+    let explicit_reply_to = body_str(&v, "reply_to").unwrap_or_default();
+    if !explicit_reply_to.trim().is_empty() && settings.get("hermes.enabled").map(|s| s == "true").unwrap_or(false) {
+        let bin = settings.get("hermes.bin").cloned().unwrap_or_else(|| "hermes".into());
+        let _ = hermes::send_message(&bin, explicit_reply_to.trim(), &reply).await;
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "reply": reply,
+        "outcome": outcome,
+        "job_id": job_id,
+        "stage_id": stage_id,
+        "duplicate": false,
+    })))
+}
+
+pub async fn hermes_commands(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let commands = state.db.list_hermes_commands(100)?;
+    Ok(Json(json!({"commands": commands})))
 }
 
 // ------------------------- opencode / backup / maintenance / shutdown -------------------------
@@ -1220,6 +1717,7 @@ pub fn api_router() -> axum::Router<Arc<AppState>> {
         .route("/api/personas", get(list_personas).post(create_persona))
         .route("/api/personas/{id}", put(update_persona).delete(delete_persona))
         .route("/api/personas/{id}/duplicate", post(duplicate_persona))
+        .route("/api/personas/{id}/approve", post(approve_persona))
         .route("/api/personas/{id}/sample", post(persona_sample))
         .route("/api/personas/{id}/sample.wav", get(persona_sample_file))
         .route("/api/schedules", get(list_schedules).post(create_schedule))
@@ -1233,8 +1731,82 @@ pub fn api_router() -> axum::Router<Arc<AppState>> {
         .route("/api/hermes/targets", get(hermes_targets))
         .route("/api/hermes/test", post(hermes_test))
         .route("/api/hermes/inbound", post(hermes_inbound))
+        .route("/api/hermes/commands", get(hermes_commands))
         .route("/api/opencode/models", get(opencode_models))
         .route("/api/backup", post(backup))
         .route("/api/maintenance/cleanup", post(maintenance_cleanup))
         .route("/api/shutdown", post(shutdown))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn settings(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn hermes_sender_allowlist_is_exact_not_substring() {
+        let s = settings(&[("hermes.allowed_senders", "whatsapp:Shrijan"), ("hermes.target", "whatsapp:Shrijan")]);
+        assert!(sender_allowed(&s, "whatsapp:Shrijan"));
+        assert!(sender_allowed(&s, "Shrijan"));
+        assert!(!sender_allowed(&s, "whatsapp:Evil whatsapp:Shrijan x"));
+        assert!(!sender_allowed(&s, "notShrijan"));
+        assert!(!sender_allowed(&s, "whatsapp:Shrijan2"));
+        assert!(!sender_allowed(&s, ""));
+        let empty = settings(&[("hermes.allowed_senders", ""), ("hermes.target", "whatsapp:Shrijan")]);
+        assert!(sender_allowed(&empty, "whatsapp:Shrijan"));
+        let none = settings(&[("hermes.allowed_senders", ""), ("hermes.target", "")]);
+        assert!(!sender_allowed(&none, "whatsapp:Shrijan"));
+    }
+
+    #[test]
+    fn hermes_parser_supports_canonical_and_job_scoped_commands() {
+        let p = parse_hermes_command("STATUS").unwrap();
+        assert_eq!(p.verb, HermesVerb::Status);
+        let p = parse_hermes_command("APPROVE research").unwrap();
+        assert_eq!(p.verb, HermesVerb::Approve);
+        assert_eq!(p.stage, Some(StageId::ResearchReview));
+        assert!(p.job.is_none());
+        let p = parse_hermes_command("APPROVE abc12345 script").unwrap();
+        assert_eq!(p.job.as_deref(), Some("abc12345"));
+        assert_eq!(p.stage, Some(StageId::ScriptReview));
+        let p = parse_hermes_command("APPROVE final").unwrap();
+        assert_eq!(p.stage, Some(StageId::FinalPublishingApproval));
+        let p = parse_hermes_command("REJECT research too vague").unwrap();
+        assert_eq!(p.stage, Some(StageId::ResearchReview));
+        assert_eq!(p.payload, "too vague");
+        let p = parse_hermes_command("FEEDBACK research: tighten the claims").unwrap();
+        assert_eq!(p.stage, Some(StageId::ResearchReview));
+        assert_eq!(p.payload, "tighten the claims");
+        let p = parse_hermes_command("FEEDBACK abc12345 script: add a source").unwrap();
+        assert_eq!(p.job.as_deref(), Some("abc12345"));
+        assert_eq!(p.stage, Some(StageId::ScriptReview));
+        assert_eq!(p.payload, "add a source");
+        let p = parse_hermes_command("reject abc12345 final: do not publish this version").unwrap();
+        assert_eq!(p.job.as_deref(), Some("abc12345"));
+        assert_eq!(p.stage, Some(StageId::FinalPublishingApproval));
+        assert_eq!(p.payload, "do not publish this version");
+    }
+
+    #[test]
+    fn hermes_parser_rejects_malformed_commands() {
+        for cmd in [
+            "",
+            "STATUS please",
+            "APPROVE",
+            "APPROVE research extra words",
+            "FEEDBACK research:",
+            "FEEDBACK research",
+            "APPROVE notastage",
+            "APPROVE abc research extra",
+            "REJECT",
+            "UNKNOWN research",
+            "approve ../research",
+        ] {
+            assert!(parse_hermes_command(cmd).is_err(), "expected rejection for {cmd:?}");
+        }
+    }
 }
